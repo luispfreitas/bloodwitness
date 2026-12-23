@@ -564,6 +564,22 @@ with `HOME=/tmp/opencode/blood-spike/home` and Blood on `PATH`.
 | Product defects found/remaining | Earlier merged-tree run exposed harness fixture/audit issues only; product fixes `54521fb` (unverified JSON nulls) and engine SQL-excerpt diagnostics were retested and PASS. **No remaining product bugs found by the harness.** Residual non-blocking contract/test-gap notes: TOML null syntax unspecified, standalone `ROLLBACK`/`END` not black-box tested, explicit rejection of `?NNN`/named params not asserted, extra unknown keys inside `when` not asserted |
 | Harness changes in this verification commit | Accept `run()` returning 1/2/0 + `sys.exit(run())`; split false-guard fixture across two templates (depth 10, 252 schedules); reduce SQL-forms fixture to 6 steps/template (12 total, 924 schedules); correct special-char fixture to real concurrency violation (guard eq 1, invariant expected 2, got=3); explicit non-goals awareness in honesty audit; assert unverified JSON `replay_token=null`, serial_bug `repro`/`replay_token=null`, and unverified text not-a-finding framing |
 
+### 6.1 Final `main` re-run (after merging the verifier and docs cleanup)
+
+Re-run on the final `main` checkout with the release binary rebuilt from that tree:
+
+- `blood check` → exit 0 (`ok: check`).
+- `blood lint` → exit 0; 40 lines of advice (39 in the locked bsqlite dependency + 1 project advice `repro.stock_verify swappable_str_params`), 0 errors, 0 warnings.
+- `blood test` → exit 0; `picked=67 passed=67 failed=0 skipped=0 refused=0` (final incremental run: 28 executed, 39 cached).
+- `blood build --release` → exit 0; binary **6,213,256 bytes**; sha256 `6eaf9de94747b9eb7093cee7686f2759ec3b9606433c6d37af1e05c85e31595d`.
+- `python3 tests/host/run_host_tests.py` → exit 0; unittest modules `Ran 20 tests ... OK`, then standalone verifier `SUMMARY: 26 passed, 0 failed, 1 skipped (27 checks)` (the runner now invokes `test_verify_bloodwitness.py` after the unittest modules).
+- `BLOODWITNESS_RUN_SLOW=1 python3 tests/host/test_verify_bloodwitness.py` → exit 0; **27 passed, 0 failed, 0 skipped**.
+- `bash scripts/demo.sh` → exit 0 (verified booking finding on stock SQLite 3.54.1, repro exits 1, fixed scenario clean 70/70).
+- `python3 tests/host/probe_bsqlite_semantics.py` → exit 0; all 36 checks matched.
+- `python3 tests/host/test_stock_repro.py` → `Ran 7 tests ... OK`.
+
+The verifier evidence in §6 above was collected in its worktree on the same product source; the final `main` re-run confirms the merged result. Measured timings on the final binary are in `README.md` §Measured numbers.
+
 ---
 
 ## 7. Harness check index
