@@ -1,0 +1,195 @@
+namespace model
+
+
+/// Unified error type passed through `?` across bloodwitness modules.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Message { msg: str },
+}
+
+/// Build a model.Error from any displayable message.
+pub fn err(msg: str) -> Error {
+    Error.Message { msg: msg.clone() }
+}
+
+/// Version of the scenario file format understood by this build.
+pub const SCENARIO_VERSION: u64 = 1
+
+/// Version reported by the CLI and written into JSON output.
+pub const TOOL_VERSION: str = "0.1.0"
+
+/// A literal value used for instance parameters, expected invariant values, or guard values.
+pub enum ParamValue {
+    Int { v: i64 },
+    Str { v: str },
+    Null,
+}
+
+/// A simple guard on a saved integer variable.
+/// `op` is one of: eq, ne, lt, le, gt, ge.
+@derive(std.Eq, std.Show)
+pub struct When {
+    pub var: str,
+    pub op: str,
+    pub value: i64,
+}
+
+/// One statement-level step inside a transaction template.
+pub struct Step {
+    pub id: str,
+    pub sql: str,
+    pub when: Option<When>,
+    pub save: Option<str>,
+}
+
+/// A named, ordered transaction template.
+pub struct Template {
+    pub name: str,
+    pub steps: Vec<Step>,
+}
+
+/// One concrete connection/instance bound to a template and positional parameters.
+pub struct Instance {
+    pub name: str,
+    pub template: str,
+    pub params: Vec<ParamValue>,
+}
+
+/// What makes an invariant fail.
+/// - Scalar: the first cell of the first row must equal `expected`.
+/// - Empty: the query must return no rows.
+pub enum InvariantKind {
+    Scalar { expected: ParamValue },
+    Empty,
+}
+
+/// An application invariant evaluated after both connections reach quiescence.
+pub struct Invariant {
+    pub id: str,
+    pub sql: str,
+    pub kind: InvariantKind,
+    pub description: str,
+}
+
+/// Explicit exploration bounds.
+pub struct Limits {
+    pub max_schedules: u64,
+    pub max_depth: u64,
+}
+
+/// A parsed and validated scenario.toml.
+pub struct Scenario {
+    pub version: u64,
+    pub name: str,
+    pub description: str,
+    pub schema_sql: str,
+    pub data_sql: str,
+    pub templates: Vec<Template>,
+    pub instances: Vec<Instance>,
+    pub invariants: Vec<Invariant>,
+    pub limits: Limits,
+}
+
+/// A concrete statement in a replayable plan: run template step `step` on connection `conn`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Action {
+    pub conn: u64,
+    pub step: u64,
+}
+
+/// One executed, skipped, or blocked step in a trace.
+/// status is one of: ok, skipped, lock_wait, stale_snapshot, failed.
+pub struct TraceEvent {
+    pub conn: u64,
+    pub step: u64,
+    pub step_id: str,
+    pub sql: str,
+    pub status: str,
+    pub value: str,
+}
+
+/// One invariant failure with a human-readable got/expected summary.
+pub struct InvariantViolation {
+    pub id: str,
+    pub description: str,
+    pub sql: str,
+    pub got: str,
+    pub expected: str,
+}
+
+/// Result of replaying a plan against two fresh bsqlite connections over MemFs.
+pub enum EvalOutcome {
+    /// All listed actions ran, both connections ended outside a transaction, and
+    /// invariants were evaluated on a fresh read connection.
+    Completed { violations: Vec<InvariantViolation>, trace: Vec<TraceEvent> },
+    /// A step would wait for another connection's write lock. Under the folded-wait
+    /// model this candidate interleaving is deferred to a post-commit ordering.
+    LockWait { conn: u64, step: u64, trace: Vec<TraceEvent> },
+    /// A DEFERRED transaction tried to write or commit after its read snapshot became
+    /// stale. The transaction is rolled back; this is not a both-succeed finding.
+    StaleSnapshot { conn: u64, step: u64, trace: Vec<TraceEvent> },
+    /// An expected application error (for example a UNIQUE constraint) or an open
+    /// transaction at the end of the plan. Not a both-succeed finding.
+    TxFailed { conn: u64, step: u64, reason: str, trace: Vec<TraceEvent> },
+}
+
+/// A serial oracle failure. Serial failures are scenario/invariant bugs, not concurrency findings.
+pub struct SerialFailure {
+    pub order: str,
+    pub violations: Vec<InvariantViolation>,
+}
+
+/// The verified-shape finding produced by exploration and shrinking.
+pub struct Finding {
+    pub invariant_id: str,
+    pub description: str,
+    pub plan: Vec<Action>,
+    pub trace: Vec<TraceEvent>,
+    pub violations: Vec<InvariantViolation>,
+    pub initial_actions: u64,
+    pub final_actions: u64,
+    pub shrink_replays: u64,
+    pub replay_token: str,
+}
+
+/// Complete result of `explore.run_check`, before stock-SQLite verification.
+pub struct CheckReport {
+    pub scenario_name: str,
+    pub schedules_explored: u64,
+    pub schedules_total: u64,
+    pub max_schedules: u64,
+    pub depth: u64,
+    pub max_depth: u64,
+    pub bounded: bool,
+    pub lock_waits: u64,
+    pub stale_snapshots: u64,
+    pub tx_failures: u64,
+    pub failing_schedules: u64,
+    pub serial_orders_tested: u64,
+    pub single_instance_tested: u64,
+    pub serial_failures: Vec<SerialFailure>,
+    pub finding: Option<Finding>,
+    pub elapsed_ns: u64,
+}
+
+/// Empty report skeleton, handy for tests and early returns.
+pub fn empty_check_report(name: str) -> CheckReport {
+    CheckReport {
+        scenario_name: name.clone(),
+        schedules_explored: 0u64,
+        schedules_total: 0u64,
+        max_schedules: 0u64,
+        depth: 0u64,
+        max_depth: 0u64,
+        bounded: false,
+        lock_waits: 0u64,
+        stale_snapshots: 0u64,
+        tx_failures: 0u64,
+        failing_schedules: 0u64,
+        serial_orders_tested: 0u64,
+        single_instance_tested: 0u64,
+        serial_failures: [],
+        finding: Option.None,
+        elapsed_ns: 0u64,
+    }
+}

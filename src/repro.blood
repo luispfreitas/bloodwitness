@@ -1,0 +1,39 @@
+namespace repro
+
+/// Result of executing the emitted reproducer under stock Python sqlite3.
+pub struct StockResult {
+    pub verified: bool,
+    pub exit_code: i64,
+    pub sqlite_version: str,
+    pub marker: str,
+    pub detail: str,
+}
+
+/// Emit a standalone Python 3 reproducer using only the standard library.
+pub fn emit_python(s: model.Scenario, plan: Vec<model.Action>, expected_ids: Vec<str>) -> str {
+    let _ = s
+    let _ = plan
+    let _ = expected_ids
+    "# repro emitter not implemented yet\nimport sys\nsys.exit(2)\n"
+}
+
+/// Encode a replay plan as a deterministic textual token.
+pub fn replay_token(plan: Vec<model.Action>) -> str {
+    let _ = plan
+    "bw1:0:"
+}
+
+/// Decode a replay token emitted by `replay_token`.
+pub fn parse_token(token: str) -> Vec<model.Action> fails { model.Error } {
+    let _ = token
+    fail .Message { msg: "replay token parser not implemented yet" }
+}
+
+/// Write the reproducer to probe_path, run it with stock python3, and check for the expected marker.
+pub fn stock_verify(source: str, probe_path: str, expected_invariant: str, python_exe: str) -> StockResult needs { std.sys.Fs, std.sys.Process } fails { model.Error } {
+    let _ = source
+    let _ = probe_path
+    let _ = expected_invariant
+    let _ = python_exe
+    fail .Message { msg: "stock verifier not implemented yet" }
+}

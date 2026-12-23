@@ -1,0 +1,51 @@
+# bloodwitness scenario: double-booking (check-then-act race)
+#
+# Two concurrent bookers run the same transaction template. Each checks whether
+# room 1 is free on day 5 and inserts only when it saw zero existing bookings.
+# Because the check and the insert are separate autocommit statements, both can
+# observe zero before either insert commits.
+
+version = 1
+name = "booking"
+description = "Double-booking: two check-then-act bookers both reserve room 1 on day 5."
+
+schema = """
+CREATE TABLE bookings (
+  id INTEGER PRIMARY KEY,
+  room INTEGER NOT NULL,
+  day INTEGER NOT NULL,
+  who TEXT NOT NULL
+);
+CREATE INDEX bookings_room_day ON bookings(room, day);
+"""
+
+data = """
+INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');
+"""
+
+[[templates]]
+name = "book"
+steps = [
+  { id = "check", sql = "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5", save = "existing" },
+  { id = "insert", sql = "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)", when = { var = "existing", op = "eq", value = 0 } },
+]
+
+[[instances]]
+name = "T1"
+template = "book"
+params = ["alice"]
+
+[[instances]]
+name = "T2"
+template = "book"
+params = ["bob"]
+
+[[invariants]]
+id = "no_double_booking"
+description = "A room can have at most one booking per day."
+sql = "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16

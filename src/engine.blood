@@ -1,0 +1,16 @@
+namespace engine
+
+/// Build the scenario's seeded WAL database in MemFs and return its main-file bytes.
+pub fn create_template(s: model.Scenario) -> Vec<u8> needs { std.sys.Fs } fails { model.Error } {
+    let _ = s
+    fail .Message { msg: "engine not implemented yet" }
+}
+
+/// Execute a replay plan on two fresh bsqlite connections and evaluate invariants at quiescence.
+pub fn evaluate_plan(s: model.Scenario, template: Vec<u8>, plan: Vec<model.Action>, run_id: u64) -> model.EvalOutcome needs { std.sys.Fs } fails { model.Error } {
+    let _ = s
+    let _ = template
+    let _ = plan
+    let _ = run_id
+    fail .Message { msg: "engine not implemented yet" }
+}

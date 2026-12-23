@@ -1,0 +1,8 @@
+namespace initcmd
+
+/// Convert a captured SQL trace (simple text or JSON) into a scenario TOML document.
+pub fn render_scenario(trace_text: str, name: str) -> str fails { model.Error } {
+    let _ = trace_text
+    let _ = name
+    fail .Message { msg: "init not implemented yet" }
+}

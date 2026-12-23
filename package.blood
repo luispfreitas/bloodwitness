@@ -1,0 +1,12 @@
+/// bloodwitness: bounded single-process SQLite WAL schedule explorer with stock-SQLite repros.
+Package {
+    name: "bloodwitness"
+    version: "0.1.0"
+    entry: "bloodwitness.main"
+    src: "src"
+    toolchain: "0.0.19"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

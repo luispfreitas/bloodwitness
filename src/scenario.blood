@@ -1,0 +1,18 @@
+namespace scenario
+
+/// Parse and validate a scenario.toml document.
+pub fn parse(text: str) -> model.Scenario fails { model.Error } {
+    let _ = text
+    fail .Message { msg: "scenario parser not implemented yet" }
+}
+
+/// Read and parse a scenario.toml from the ambient filesystem.
+pub fn load(path: str) -> model.Scenario needs { std.sys.Fs } fails { model.Error } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Message { msg: "cannot read scenario file: $path" }
+        std.Malformed { .. } => fail .Message { msg: "scenario file is not valid UTF-8: $path" }
+    }
+    parse(text)?
+}

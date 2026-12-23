@@ -1,0 +1,53 @@
+# bloodwitness scenario: double-booking fixed with BEGIN IMMEDIATE
+#
+# Same booking logic as booking.toml, but the check and insert are wrapped in a
+# single BEGIN IMMEDIATE ... COMMIT transaction. A second writer's BEGIN IMMEDIATE
+# waits for the first writer to commit ("lock_wait" is folded by the explorer),
+# then reads existing = 1 and skips its insert.
+
+version = 1
+name = "booking_fixed"
+description = "Double-booking fixed: BEGIN IMMEDIATE serializes the check-then-act transaction."
+
+schema = """
+CREATE TABLE bookings (
+  id INTEGER PRIMARY KEY,
+  room INTEGER NOT NULL,
+  day INTEGER NOT NULL,
+  who TEXT NOT NULL
+);
+CREATE INDEX bookings_room_day ON bookings(room, day);
+"""
+
+data = """
+INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');
+"""
+
+[[templates]]
+name = "book"
+steps = [
+  { id = "begin", sql = "BEGIN IMMEDIATE" },
+  { id = "check", sql = "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5", save = "existing" },
+  { id = "insert", sql = "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)", when = { var = "existing", op = "eq", value = 0 } },
+  { id = "commit", sql = "COMMIT" },
+]
+
+[[instances]]
+name = "T1"
+template = "book"
+params = ["alice"]
+
+[[instances]]
+name = "T2"
+template = "book"
+params = ["bob"]
+
+[[invariants]]
+id = "no_double_booking"
+description = "A room can have at most one booking per day."
+sql = "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16

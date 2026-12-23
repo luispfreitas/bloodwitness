@@ -1,0 +1,6 @@
+namespace bloodwitness
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("bloodwitness: scaffold (modules under construction)")
+    2u8
+}

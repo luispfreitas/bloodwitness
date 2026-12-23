@@ -1,0 +1,403 @@
+# bloodwitness v0.1 — engineering design & module contract
+
+This document is the coordination contract for the build. The user-facing pitch is
+"A runnable repro for SQLite concurrency bugs in 5 seconds — no cluster." The v0.1
+implementation is deliberately small and honest: bounded statement-level exploration of
+two bsqlite connections over one MemFs WAL database, a serial oracle, a shrinker, a
+replay token, and a stock-Python-`sqlite3` reproducer that must actually fail before a
+finding is reported.
+
+Everything runs on Blood **0.0.19** pinned in `package.blood`. No crypto, TLS, JWT,
+network calls, or FFI.
+
+## 1. Scenario format (TOML)
+
+`scenario.parse(text)` returns a fully validated `model.Scenario` or `model.Error`.
+Top-level keys:
+
+| key | type | required | meaning |
+|---|---|---|---|
+| `version` | int | yes | must be `1` |
+| `name` | str | yes | non-empty, stable scenario id |
+| `description` | str | no (default `""`) | human summary |
+| `schema` | str | yes (may be empty only if no table is referenced) | SQLite DDL executed once on a fresh WAL database |
+| `data` | str | no (default `""`) | seed INSERTs executed after `schema` |
+| `[[templates]]` | array of tables | yes | named transaction templates |
+| `[[instances]]` | array of tables | yes, exactly 2 | concrete connections |
+| `[[invariants]]` | array of tables | yes, at least 1 | checks evaluated at quiescence |
+| `[limits]` | table | no | `max_schedules` (default 1000), `max_depth` (default 16) |
+
+Template table:
+
+```toml
+[[templates]]
+name = "book"                    # unique, non-empty
+steps = [                        # 1..=12 steps; total steps over both instances <= max_depth
+  { id = "check", sql = "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5", save = "existing" },
+  { id = "insert", sql = "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
+    when = { var = "existing", op = "eq", value = 0 } },
+]
+```
+
+Step keys:
+- `id` optional str, default `"s<n>"` (0-based within template); unique within template is nice but not required.
+- `sql` required non-empty str: exactly one SQLite statement (a trailing `;` is allowed;
+  an internal `;` outside string literals is rejected with a clear diagnostic).
+- `when` optional inline table `{ var = "<name>", op = "<op>", value = <i64> }`. `op` is
+  one of `eq`, `ne`, `lt`, `le`, `gt`, `ge` (default `eq` if omitted). Guard compares the
+  saved integer variable with `value`. An undefined variable makes the guard false (so
+  shrinking can never turn a guarded step into an unguarded one).
+- `save` optional str: only valid on row-returning steps (`SELECT`/`WITH`/`VALUES`); saves
+  the first cell of the first row as an `i64`. Non-integer / NULL / no row is a clear
+  runtime scenario error. Variable names are per-instance.
+
+Instance table:
+
+```toml
+[[instances]]
+name = "T1"          # unique, non-empty (usually T1, T2)
+template = "book"    # must name a template
+params = ["alice"]   # optional, default []; values may be int, str, or null
+```
+
+Parameter binding: a step's SQL may use positional `?` placeholders (count `?` outside
+single/double-quoted SQL literals). If it has `k > 0` placeholders, bind the instance's
+first `k` params (in order). Fewer params than placeholders is a validation error. Zero
+placeholders means no binding (do not call a binding exec with unused params). `?NNN` and
+named parameters are out of scope for v0.1.
+
+Invariant table:
+
+```toml
+[[invariants]]
+id = "no_double_booking"         # unique, non-empty
+description = "..."              # optional, default ""
+sql = "SELECT count(*) FROM ..." # single row-returning statement
+expected = 0                     # scalar form: int, str, or null (also accepts bool? no: int/str only)
+# kind = "empty"                 # alternative predicate form: query must return zero rows
+```
+
+If `kind = "empty"` is present, `expected` must be absent and a non-empty result is a
+violation. If `kind` is absent or `"scalar"`, `expected` is required and the first cell of
+the first row must equal it. Any other `kind` is an error. Applying scalar expectations
+to a query returning more than one row is allowed (only the first cell of the first row is
+compared) but `empty` expresses row predicates. `expected` types: integer (i64), string, or
+null — reject floats/bools with a clear message.
+
+Limits: `max_schedules` > 0 (capped at 100000 for safety), `max_depth` >= 2 and <= 24.
+Both instances' total step count must be <= `max_depth`; otherwise report a scenario error
+saying how many steps were found and what limit to raise. A template may have at most 16
+steps. `version` must be 1. Unknown top-level keys are rejected to catch typos; unknown keys
+inside templates/steps/invariants/limits are also rejected.
+
+Validation messages must be specific, e.g. `scenario: [[instances]] must contain exactly 2
+entries (found 1)` and include template/step context for SQL restrictions. Unsupported SQL
+is diagnosed by the engine at setup/execution time, never skipped silently.
+
+Canonical examples: `examples/booking.toml` (autocommit check-then-insert, 2-step template,
+3 total? no: 2 steps per instance = 4 total, C(4,2)=6 interleavings, 4 of them fail) and
+`examples/booking_fixed.toml` (BEGIN IMMEDIATE + COMMIT, 4 steps per instance = 8 total,
+C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules, 0 findings).
+
+## 2. Engine semantics (`src/engine.blood`)
+
+- `create_template(s)` builds `/bw-template.db` in the ambient `Fs` (MemFs in tests, host
+  Fs in the CLI). Use `Database.open_writer("/bw-template.db", "/")`, execute
+  `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then `s.schema_sql`, then
+  `s.data_sql` (non-empty parts). Any SQLite error becomes a `model.Error.Message` with
+  the stage (`schema`, `data`) and `bsqlite.error_text`. Close the writer and return the
+  main file bytes via `std.sys.Fs.read`. Check that read errors are converted to
+  `model.Error`.
+- `evaluate_plan(s, template, plan, run_id)` writes `template` to
+  `/bw-run-<run_id>.db`, opens two writer connections on it with `busy_timeout=0` and
+  scratch `"/"`, and executes `plan` actions in order. Each action `{conn, step}` executes
+  `s.templates[instance[conn].template].steps[action.step]` with `conn`'s params and saved
+  variables. It must close both connections on every path and never leak a live bsqlite
+  `Database` (linear values must be consumed).
+- Classification of each step before execution:
+  - leading keyword (after whitespace/comments, case-insensitive) determines row-returning:
+    `SELECT`, `WITH`, `VALUES` (and `PRAGMA` treated as row-returning if it produces rows);
+    everything else is non-row-returning. `INSERT ... RETURNING` is executed with `exec`
+    (no capture); use `save` only on row-returning steps.
+  - transaction state is tracked per connection (also use `Database.is_in_transaction`
+    where helpful): explicit transaction opened by `BEGIN`/`BEGIN DEFERRED/IMMEDIATE/EXCLUSIVE`;
+    `has_read` set when a row-returning step succeeds inside an explicit transaction;
+    `has_write` set when a non-row-returning non-transaction-control step succeeds inside
+    an explicit transaction; `writer_conn` is the connection that successfully ran
+    `BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE` or a write inside an explicit transaction and has
+    not yet committed/rolled back.
+  - `.Busy` from bsqlite is classified explicitly:
+    - if another connection currently holds `writer_conn` (static interleaving attempts a
+      blocked step while the other writer is still open): return `EvalOutcome.LockWait`
+      for this candidate. Do not wait or retry inside the engine. The explorer folds this
+      candidate into the equivalent post-commit order, which is enumerated separately.
+    - else if this connection is inside an explicit transaction and `has_read && !has_write`
+      and the step is a write or `COMMIT`: this is a stale-snapshot abort
+      (`SQLITE_BUSY_SNAPSHOT` in stock WAL mode). Best-effort `ROLLBACK`; return
+      `EvalOutcome.StaleSnapshot`.
+    - otherwise return `EvalOutcome.LockWait` (e.g. contended `BEGIN IMMEDIATE` when the
+      lock holder was not tracked, or an autocommit write busy).
+  - `.Constraint` (or other expected application-level failure?) — `.Constraint` returns
+    `EvalOutcome.TxFailed` with a concise reason; best-effort rollback if in a transaction.
+    Any other bsqlite error (`.Sql`, `.Unsupported`, `.Usage`, `.Transaction`, `.Io`,
+    `.Corrupt`, `.Mismatch`, `.IntegerOverflow`, `.ResourceLimit`, etc.) is a fatal
+    `model.Error` diagnostic naming the instance, step id and `bsqlite.error_text`; never
+    silently skip unsupported SQL. (`.NotFound` has no application meaning here; fatal.)
+  - guard false: do not run SQL; append TraceEvent status `"skipped"`; continue.
+  - on success: append TraceEvent status `"ok"` and a short value summary
+    (`"0"` for a saved scalar, `"rows=N"` for an unsaved query, `"changes=N"` for DML,
+    `"ok"` for transaction control). Update saved vars / flags.
+- LockWait/StaleSnapshot/TxFailed return immediately with the trace so far (plus an event
+  for the blocked/failed step with matching status). Do not evaluate invariants for them.
+- After all actions: if either connection is still in a transaction, rollback both and
+  return `EvalOutcome.TxFailed` with reason `"uncommitted transaction at end of schedule"`
+  (never evaluate invariants on uncommitted state). Otherwise close both writer
+  connections, open a fresh read connection `Database.open(path)`, evaluate **all**
+  invariants, close it, and return `EvalOutcome.Completed { violations, trace }` where
+  `violations` contains only failed invariants. Invariant query errors are fatal
+  `model.Error` diagnostics naming the invariant. Empty kind: violation when rows exist
+  (`got` `"N rows"`, `expected` `"0 rows"`). Scalar kind: compare first cell (i64 / str /
+  null) to expected; `got`/`expected` are concise strings (int decimal, string as-is or
+  quoted, `"NULL"`). A query returning no row is a mismatch for scalar form.
+- `run_id` must be unique per evaluation within one Fs; callers increment a counter.
+
+## 3. Explorer (`src/explore.blood`)
+
+`run_check(s, max_schedules_override: Option<u64>) -> CheckReport`.
+
+1. Resolve limits: override if `.Some(n)` (n > 0) else `s.limits.max_schedules`; apply
+   the 100000 cap consistently. `depth` = total step count across the 2 instances
+   (validated <= max_depth).
+2. Build template once with `engine.create_template(s)`.
+3. **Serial oracle** (fresh DB each evaluation; run IDs from a local counter starting at 0):
+   - Single-instance: for each instance i, replay its own steps alone on connection 0
+     (`Action { conn: 0, step: s }` for s in 0..len(template_i)). If that evaluation is
+     not `Completed` (e.g. open tx, error, constraint) or has violations, record a
+     `SerialFailure` with order `"single:<instance name>"` (and violations; for non-
+     completed/error use a synthetic violation with id `"serial"` and detail in got).
+   - Serial orders for 2 instances: `[0,1]` (conn0 all steps then conn1 all steps) and
+     `[1,0]`, same fresh DB. Record failures with order `"serial:<name0>-><name1>"`, etc.
+   - `single_instance_tested = 2`, `serial_orders_tested = 2`.
+   - If any serial failure exists: return report with `serial_failures` populated, no
+     finding, zero schedules explored. CLI treats this as a scenario/invariant bug, not a
+     concurrency finding.
+4. **Bounded interleavings**: total = n0 + n1 (<= 16 effectively; max_depth <= 24). Candidate
+   count = C(total, n0). Enumerate canonical binary interleavings in deterministic
+   lexicographic order of mask `0 .. (1u64 << total)`: popcount(mask) must equal n0; bit
+   `p` (from most-significant used bit? define clearly) chooses which instance acts at
+   position p. Document mapping in code; any consistent mapping is fine. Stop when
+   evaluated candidates reach `max_schedules`; if unenumerated candidates remain, set
+   `bounded = true`. `schedules_explored` counts every evaluated candidate (including
+   lock-wait/stale/failed candidates); `schedules_total = C(total, n0)`; `max_schedules`
+   is the cap used; `depth` total actions.
+   For each candidate: build an action plan interleaving the per-connection steps in that
+   order, call `engine.evaluate_plan` with a new run_id. Count `lock_waits`,
+   `stale_snapshots`, `tx_failures`. If `Completed` with violations non-empty (and no
+   previous serial failures), increment `failing_schedules`; keep the first failing plan
+   as the shrink seed.
+5. **Shrink** (only if a failing plan exists): greedily remove actions. For i from 0 while
+   i < plan.len(): candidate = plan without index i; replay on fresh run_id; accept iff
+   outcome is `Completed` with a violation whose id equals the first violation id of the
+   current best (also require same first violated id, not merely any violation). Count
+   each replay in `shrink_replays`; do not count the initial exploration. On accept,
+   replace best; restart scan from 0 (or continue carefully) until one full pass removes
+   nothing. The engine's open-transaction guard prevents shrinking away COMMIT. Guard
+   undefined=fail prevents shrinking away reads that only feed skips. Store
+   `initial_actions = total`, `final_actions = best.len()`, trace/violations from the
+   final best replay, `invariant_id` = first violation id, description from that
+   invariant, and `replay_token = repro.replay_token(best)`. A finding is left as
+   `.None` if no failing candidate.
+6. Timing: measure wall ns around serial oracle + exploration + shrink using
+   `std.perf.now_ns()` (or `std.sys.Clock.now()`; use whatever compiles in native tests
+   with only Fs? `std.perf.now_ns` works — verify). `elapsed_ns` in report.
+
+Important: all evaluations in one `run_check` share ambient Fs (MemFs in tests; host Fs in
+CLI) and run IDs must be unique across serial + exploration + shrink. The template path is
+`/bw-template.db`; run paths `/bw-run-<id>.db`. The host CLI should run with real Fs; do
+not leave thousands of files in project root: evaluate_plan writes under ambient Fs; in
+the CLI, wrap the whole `run_check` in `provide { std.sys.MemFs }` so all scratch DB files
+stay in memory and only scenario input/output use host Fs! (Important for CLI.)
+
+## 4. Repro emitter & stock verifier (`src/repro.blood`)
+
+- `replay_token(plan) -> str`: `bw1:<count>:<conn>.<step>,<conn>.<step>,...` (e.g.
+  `bw1:4:0.0,1.0,0.1,1.1`). Empty plan → `bw1:0:`. Deterministic.
+- `parse_token(token) -> Vec<Action> fails { model.Error }`: strict parser; validates prefix
+  `bw1:`, count, two decimal integers per comma-separated pair, no trailing garbage;
+  rejects invalid tokens with clear message. Does not validate against scenario (caller
+  validates step indices < template length and conn in 0..1).
+- `emit_python(s, plan, expected_ids) -> str`: pure, deterministic standalone Python 3
+  source. Requirements:
+  - shebang `#!/usr/bin/env python3`, docstring noting generated by bloodwitness, scenario
+    name, and that it uses only the standard library and stock `sqlite3`.
+  - Embed schema and data scripts, the concrete executed actions (conn index, SQL string
+    with `?` placeholders, bound params list) derived from `s` and `plan`, and invariants.
+    Only actions in `plan` are emitted (they are the shrunk, executed steps). Bind params
+    using the same rule as engine (count `?`; take instance params prefix).
+  - Create a temporary directory (tempfile.TemporaryDirectory) and DB file; one setup
+    connection with `isolation_level=None`: `PRAGMA journal_mode=WAL`, `executescript`
+    schema then data if non-empty; close. Open two stock connections with
+    `sqlite3.connect(path, isolation_level=None, timeout=0.0)`, and
+    `PRAGMA busy_timeout=0`; execute actions in order (`conn.execute(sql, params)`; fetch
+    rows when `cursor.description is not None` to consume SELECTs). Execute every action
+    in the plan (guards were resolved during exploration; shrunk plan contains only
+    executed actions; skipped actions were removed).
+  - Close both action connections. Then open a fresh read connection and evaluate
+    invariants. On `sqlite3.Error` anywhere: print a line starting
+    `BLOODWITNESS_REPRO_ERROR:` with the error and `sys.exit(2)` (not a violation).
+  - For each failed invariant print exactly one line:
+    `BLOODWITNESS_REPRO: invariant <id> violated sqlite=<sqlite3.sqlite_version> got=<...>
+    expected=<...>` (single line, keep details simple). If any invariant fails, print all
+    failed-marker lines and `sys.exit(1)`. If none fail, print
+    `BLOODWITNESS_REPRO: no violation scenario=<name> sqlite=<version>` and exit 0.
+  - If `expected_ids` is non-empty, the Python script still checks all invariants, but
+    the stock verifier requires one of the expected ids to appear violated. (Marker format
+    must let the verifier check both marker and id.)
+  - No network, no third-party modules, no shell, deterministic output.
+- `stock_verify(source, probe_path, expected_invariant, python_exe) -> StockResult needs {
+  std.sys.Fs, std.sys.Process } fails { model.Error }`:
+  write `source` to `probe_path` (convert Fs errors), run `python_exe -I -B probe_path`
+  via `std.sys.Process.run_status` with a bounded timeout (e.g. 10 s) and captured output.
+  `StockResult { verified, exit_code, sqlite_version, marker, detail }`: verified iff exit
+  code is exactly 1, stdout contains `BLOODWITNESS_REPRO: invariant <expected_invariant>
+  violated`, and `sqlite=` version token can be extracted (or still verified with version
+  `"unknown"` if marker matched). `exit_code = -1` for non-code exits. `marker` =
+  first line containing `BLOODWITNESS_REPRO:`. `detail` includes concise stdout/stderr.
+  Missing python binary/spawn failure is a `model.Error` with clear message "cannot run
+  Python ...; install Python 3 or pass --python".
+- HARD RULE: CLI only reports a finding when `stock_verify.verified` is true.
+
+## 5. CLI, init, reports (`src/init.blood`, `src/report.blood`, `src/main.blood`)
+
+`bloodwitness 0.1.0` usage:
+
+```
+bloodwitness check <scenario.toml> [--json] [--max-schedules N] [--repro PATH] [--python EXE]
+bloodwitness replay <scenario.toml> <token> [--json] [--repro PATH] [--python EXE]
+bloodwitness init <trace.txt|trace.json> [-o PATH] [--name NAME]
+bloodwitness --help | -h | --version | -V
+```
+
+No interactive prompts; all flags parse anywhere after the subcommand; `--` ends flags.
+Default repro path: `repro.py` in current working directory. `--python` default:
+`BLOODWITNESS_PYTHON` env var if set, else `python3`. `--max-schedules` must be a positive
+integer. Unknown flags/commands/missing args → stderr diagnostic + exit 2.
+
+Exit codes:
+- `0`: clean (no finding in explored bounded schedules), regardless of bounded flag (text
+  and JSON clearly say BOUNDED when cap hit).
+- `1`: verified finding (check) or reproduced token (replay), only after stock verification.
+- `2`: usage error, scenario/parse/IO/runtime/unsupported SQL error, serial-oracle
+  scenario/invariant bug, or a candidate that did not reproduce on stock SQLite
+  (unverified — never reported as a finding).
+
+`check` pipeline in main:
+1. parse args; load scenario with `scenario.load` (host Fs).
+2. build template + explore (all scratch DB work inside `provide { std.sys.MemFs }`; the
+   template + evaluation need Fs; call `explore.run_check` there; report carries no live
+   handles). Scenario parsing can happen on host Fs before/after.
+3. If `report.serial_failures` non-empty: status `"serial_bug"`; print text/JSON; exit 2.
+4. If finding exists: get violated ids (at least the first `invariant_id`), emit Python
+   with `repro.emit_python`. Ensure `.blood` dir exists, probe path `.blood/verify.py`
+   (overwrite each run). Call `repro.stock_verify(source, ".blood/verify.py", first_id,
+   python_exe)`. If verified: write source to the repro output path (create parent dir if
+   needed; `Fs.write` takes bytes), status `"finding"`, exit 1. If not verified: status
+   `"unverified"`, do NOT write/overwrite the final repro path with a false repro, print
+   a clear divergence message (and JSON), exit 2. (The probe file may remain under
+   `.blood/` for debugging.)
+5. If no finding: status `"bounded_clean"` if `report.bounded` else `"clean"`; exit 0.
+6. `--json`: stdout must be a single valid JSON object and nothing else (diagnostics on
+   stderr only). Without `--json`: readable report on stdout; usage/errors on stderr.
+
+`replay` pipeline:
+1. load scenario, parse token with `repro.parse_token`, validate each action (conn < 2,
+   step < template step count) and plan non-empty; error exit 2 otherwise.
+2. inside MemFs `provide`: build template and `engine.evaluate_plan(... run_id 0)`. If not
+   Completed or no violations: print "token did not reproduce a violation" (JSON status
+   `"not_reproduced"`), exit 2? Or exit 0? Choose: replay expects to reproduce; if it no
+   longer reproduces, exit 2 (error/failure to replay) with JSON `reproduced:false`. If
+   violations: emit Python for the plan, stock verify; if verified: write repro to path
+   (default `repro.py`), print replay report, exit 1; if unverified: exit 2. JSON includes
+   token, plan, output, stock fields, reproduced true/false.
+   `replay` exit 1 when reproduced mirrors `check` and `repro.py` (nonzero when bug present).
+3. Replay should not rerun serial oracle/explorer/shrink; exact plan only.
+
+`check` text report should include: tool/version/engine line, scenario name/description,
+templates × instances count, steps, invariant count; serial oracle summary; "explored N of
+M interleavings (depth d, max_schedules L)" + bounded/exhaustive-within-model wording
+(avoid unqualified "exhaustive"); lock-waits folded, stale snapshots, tx failures, failing
+schedules; shrink summary; finding block with invariant id, violated values, minimal plan
+numbered steps (instance name, step id, SQL, value), stock verification + SQLite version,
+repro path, replay token + exact replay command; clear clean/bounded/serial/unverified
+messages. JSON schema fields (at minimum):
+`tool`, `version`, `scenario` {name,path,description}, `status`, `model` {engine, journal_mode:"wal",
+instances:2, busy_timeout_ms:0, lock_wait_policy:"folded_to_post_commit_order"},
+`exploration` {schedules_explored, schedules_total, max_schedules, depth, max_depth, bounded,
+lock_waits, stale_snapshots, tx_failures, failing_schedules, single_instance_tested,
+serial_orders_tested, serial_failures:[{order, violations:[{id,got,expected}]}]},
+`finding` (object or null) with invariant_id, description, actions, minimal_schedule
+[{conn, instance, step, step_id, sql, status, value}], violations [{id,description,got,expected}],
+shrink {initial_actions, final_actions, replays}, `repro` {path, stock_verified,
+stock_sqlite_version, marker} or null, `replay_token` (string or null), `timing`
+{elapsed_ms, schedules_per_sec}. For error output under `--json`:
+`{"tool":"bloodwitness","version":"0.1.0","status":"error","error":{"kind":"...","message":"..."}}`.
+JSON escaping must be correct (backslash, quote, control chars, newlines).
+
+`init`: `initcmd.render_scenario(trace_text, name) -> str fails { model.Error }` converts
+a simple trace into a scenario TOML template. Text trace format: one statement per line;
+optional connection/transaction label `T1:` / `T2:` (also accept `A:`, `B:`, `conn1:`,
+`conn2:`? Keep spec: `T1:` and `T2:` are the documented labels; a line without a label
+belongs to `T1`). Lines whose trimmed text starts with `--` or `#` are comments; blank
+lines ignored. JSON trace format (detected by first non-space char `[` or `{`): either an
+array of objects `[{"tx":"T1","sql":"..."}, ...]` (also accept keys `conn` or `t` and
+`stmt`/`statement`) or `{"statements":[...]}`. Error on empty trace or malformed JSON/entry.
+Infer templates: group statements by label in first-seen order; if only one label (or no
+labels) exists, emit one template (name `"tx"`) used by both instances; if two+ labels,
+emit one template per label (sanitized name e.g. `t1`, `t2`) and one matching instance each.
+If exactly two labels have identical ordered SQL, merge into one template with two
+instances (nice-to-have). Preserve statement order, strip surrounding whitespace. Each step
+gets `id = "s0"`, `id = "s1"`, ...; no guards/saves. Schema/data are editable placeholders
+commented `-- TODO`. Invariants: always include one active trivial placeholder
+`id = "placeholder"`, `sql = "SELECT 0"`, `expected = 0`, description explaining it must
+be replaced, plus commented examples for duplicate check / value non-negative / balance
+preserved. `[limits]` defaults written explicitly. Output must parse with
+`scenario.parse`. TOML string quoting must escape backslashes/quotes/newlines correctly
+(prefer TOML literal strings or escaped basic strings). Main handles `-o PATH` (create
+parent dirs if needed) and stdout otherwise, `--name NAME` override; default name derived
+from trace filename stem (lowercase alnum/underscore; fallback `trace`).
+
+## 6. Ownership map for parallel agents
+
+Base (already in repo): `package.blood`, `package.lock`, `src/model.blood`,
+`examples/booking.toml`, `examples/booking_fixed.toml`, `docs/DESIGN.md`, stub files.
+
+| agent | owns | do not touch |
+|---|---|---|
+| scenario | `src/scenario.blood`, `src/scenario_tests.blood` | other modules |
+| engine | `src/engine.blood`, `src/engine_tests.blood` | other modules |
+| explore | `src/explore.blood`, `src/explore_tests.blood` | other modules |
+| repro | `src/repro.blood`, `src/repro_tests.blood` | other modules |
+| cli | `src/report.blood`, `src/main.blood`, `src/report_tests.blood`, maybe `src/main_tests.blood` | other modules |
+| init | `src/init.blood`, `src/init_tests.blood`, `templates/invariants/*.toml` | other modules |
+| examples | `examples/*.toml` (all except canonical booking pair unless fixing a clear bug), `tests/host/*`, `scripts/demo.sh` | `src/` |
+| probe | `docs/BSQLITE-NOTES.md`, `tests/host/probe_*` | `src/` |
+| docs | `README.md`, `AGENTS.md`, `skills/bloodwitness/SKILL.md`, `.github/workflows/ci.yml` | `src/` |
+| verifier | `docs/VERIFICATION.md`, `tests/host/test_verify_*` | `src/` |
+
+Agents must work only in their assigned git worktree and edit only owned files. If a
+contract change is needed in base/model, note it in the commit message/report rather than
+editing outside ownership (orchestrator integrates). Stub modules exist so each file can
+be checked individually as long as signatures used by other agents match this contract.
+Tests live in sibling `*_tests.blood` files, namespace matching, and use `provide {
+std.sys.MemFs }` where DB/Fs is needed. Run `blood check` and `blood test <file>` on owned
+targets; full integration is done by the orchestrator.
+
+Blood environment for every agent:
+
+```sh
+export HOME=/tmp/opencode/blood-spike/home
+export PATH=/tmp/opencode/blood-spike/home/.blood/bin:$PATH
+```
+
+Never modify anything outside the assigned worktree (except /tmp/opencode/sqlwitness-dev
+scratch). Use `git add` + `git commit` in the worktree with a clear message.

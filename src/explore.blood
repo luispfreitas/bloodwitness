@@ -1,0 +1,8 @@
+namespace explore
+
+/// Run serial oracle, bounded two-instance exploration, selection, and shrinking.
+pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> model.CheckReport needs { std.sys.Fs } fails { model.Error } {
+    let _ = s
+    let _ = max_schedules_override
+    fail .Message { msg: "explorer not implemented yet" }
+}
