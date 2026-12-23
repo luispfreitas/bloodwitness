@@ -1,16 +1,673 @@
 namespace engine
 
+// --- SQL surface helpers -----------------------------------------------------
+
+@derive(Copy)
+priv enum StmtKind {
+    Query,
+    BeginDeferred,
+    BeginImmediate,
+    BeginExclusive,
+    Commit,
+    Rollback,
+    OtherTx,
+    OtherWrite,
+}
+
+@derive(Copy)
+priv enum StepResultKind { Ok, Skipped, LockWait, StaleSnapshot, TxFailed }
+
+priv struct StepReport {
+    priv event: model.TraceEvent,
+    priv kind: StepResultKind,
+    priv reason: str,
+}
+
+priv struct ConnState {
+    priv in_tx: bool,
+    priv has_read: bool,
+    priv has_write: bool,
+    priv vars: Map<str, i64>,
+}
+
+priv struct World {
+    priv c0: ConnState,
+    priv c1: ConnState,
+    priv writer_conn: Option<u64>,
+}
+
+priv enum PlanRun {
+    Quiescent { trace: Vec<model.TraceEvent> },
+    LockWait { conn: u64, step: u64, trace: Vec<model.TraceEvent> },
+    StaleSnapshot { conn: u64, step: u64, trace: Vec<model.TraceEvent> },
+    TxFailed { conn: u64, step: u64, reason: str, trace: Vec<model.TraceEvent> },
+}
+
+priv fn is_sql_space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+priv fn is_sql_ident_start(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn is_sql_ident_char(c: u8) -> bool {
+    is_sql_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+priv fn skip_sql_trivia(b: [u8], start: u64) -> u64 {
+    let i = start
+    let scanning = true
+    while scanning {
+        while i < b.len && is_sql_space(b[i]) { i += 1 }
+        if i + 1 < b.len && b[i] == 45 && b[i + 1] == 45 {
+            i += 2
+            while i < b.len && b[i] != 10 { i += 1 }
+        } else if i + 1 < b.len && b[i] == 47 && b[i + 1] == 42 {
+            i += 2
+            let closed = false
+            while i + 1 < b.len {
+                if b[i] == 42 && b[i + 1] == 47 {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { i = b.len }
+        } else {
+            scanning = false
+        }
+    }
+    i
+}
+
+priv fn read_sql_word(sql: str, start: u64) -> (str, u64) {
+    let b: [u8] = sql
+    let i = skip_sql_trivia(b, start)
+    let begin = i
+    while i < b.len && is_sql_ident_char(b[i]) { i += 1 }
+    if i == begin { return ("", i) }
+    (sql[begin..i].clone(), i)
+}
+
+priv fn word_is(word: str, want: str) -> bool {
+    let n = word.len()
+    if n != want.len() { return false }
+    for j in 0..n {
+        let c = word.byte(j)
+        let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+        if up != want.byte(j) { return false }
+    }
+    true
+}
+
+priv fn classify_sql(sql: str) -> StmtKind {
+    let (w, p) = read_sql_word(sql, 0)
+    if word_is(w, "SELECT") || word_is(w, "WITH") || word_is(w, "VALUES") || word_is(w, "PRAGMA") {
+        return .Query
+    }
+    if word_is(w, "BEGIN") {
+        let (w2, _) = read_sql_word(sql, p)
+        if word_is(w2, "IMMEDIATE") { return .BeginImmediate }
+        if word_is(w2, "EXCLUSIVE") { return .BeginExclusive }
+        return .BeginDeferred
+    }
+    if word_is(w, "COMMIT") || word_is(w, "END") { return .Commit }
+    if word_is(w, "ROLLBACK") {
+        let (w2, _) = read_sql_word(sql, p)
+        if word_is(w2, "TO") { return .OtherTx }
+        return .Rollback
+    }
+    if word_is(w, "SAVEPOINT") || word_is(w, "RELEASE") { return .OtherTx }
+    .OtherWrite
+}
+
+priv fn skip_quoted(b: [u8], start: u64, quote: u8) -> u64 {
+    let i = start + 1
+    let done = false
+    while i < b.len && !done {
+        if b[i] == quote {
+            if i + 1 < b.len && b[i + 1] == quote {
+                i += 2
+            } else {
+                i += 1
+                done = true
+            }
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn count_placeholders(sql: str) -> u64 {
+    let b: [u8] = sql
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == 39 || c == 34 {
+            i = skip_quoted(b, i, c)
+        } else if c == 45 && i + 1 < b.len && b[i + 1] == 45 {
+            i += 2
+            while i < b.len && b[i] != 10 { i += 1 }
+        } else if c == 47 && i + 1 < b.len && b[i + 1] == 42 {
+            i += 2
+            let closed = false
+            while i + 1 < b.len {
+                if b[i] == 42 && b[i + 1] == 47 {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { i = b.len }
+        } else if c == 96 {
+            i += 1
+            while i < b.len {
+                if b[i] == 96 {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+        } else if c == 91 {
+            i += 1
+            while i < b.len {
+                if b[i] == 93 {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+        } else if c == 63 {
+            count += 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+// --- value and state helpers -------------------------------------------------
+
+priv fn new_conn_state() -> ConnState {
+    ConnState {
+        in_tx: false,
+        has_read: false,
+        has_write: false,
+        vars: Map.new(),
+    }
+}
+
+priv fn new_world() -> World {
+    World { c0: new_conn_state(), c1: new_conn_state(), writer_conn: .None }
+}
+
+priv fn saved_lookup(world: World, conn: u64, name: str) -> Option<i64> {
+    if conn == 0 { world.c0.vars.lookup_str(name) } else { world.c1.vars.lookup_str(name) }
+}
+
+priv fn set_saved(mut world: World, conn: u64, name: str, value: i64) {
+    if conn == 0 {
+        world.c0.vars.insert(name.clone(), value)
+    } else {
+        world.c1.vars.insert(name.clone(), value)
+    }
+}
+
+priv fn mark_read(mut world: World, conn: u64) {
+    if conn == 0 {
+        if world.c0.in_tx { world.c0.has_read = true }
+    } else {
+        if world.c1.in_tx { world.c1.has_read = true }
+    }
+}
+
+priv fn reset_tx_state(mut world: World, conn: u64, in_tx: bool) {
+    if conn == 0 {
+        world.c0.in_tx = in_tx
+        world.c0.has_read = false
+        world.c0.has_write = false
+    } else {
+        world.c1.in_tx = in_tx
+        world.c1.has_read = false
+        world.c1.has_write = false
+    }
+}
+
+priv fn guard_passes(world: World, conn: u64, when: model.When, inst_name: str, step: model.Step) -> bool fails { model.Error } {
+    let .Some(saved) = saved_lookup(world, conn, when.var) else { return false }
+    if when.op == "eq" { return saved == when.value }
+    if when.op == "ne" { return saved != when.value }
+    if when.op == "lt" { return saved < when.value }
+    if when.op == "le" { return saved <= when.value }
+    if when.op == "gt" { return saved > when.value }
+    if when.op == "ge" { return saved >= when.value }
+    fail model.err("engine: instance $inst_name step ${step.id}: unknown guard op '${when.op}'")
+}
+
+priv fn param_to_owned(p: model.ParamValue) -> bsqlite.OwnedVal {
+    if p is .Int { v: n } { return bsqlite.OwnedVal.Int(n) }
+    if p is .Str { v: s } { return bsqlite.OwnedVal.text(s) }
+    bsqlite.OwnedVal.Null
+}
+
+priv fn build_params(inst: model.Instance, ph: u64, step: model.Step) -> Vec<bsqlite.OwnedVal> fails { model.Error } {
+    if ph == 0 { return [] }
+    if inst.params.len() < ph {
+        fail model.err("engine: instance ${inst.name} step ${step.id}: SQL has $ph placeholder(s) but instance has ${inst.params.len()} param(s)")
+    }
+    let out: Vec<bsqlite.OwnedVal> = []
+    for i in 0..ph {
+        out.push(param_to_owned(inst.params[i]))
+    }
+    out
+}
+
+priv fn format_param(p: model.ParamValue) -> str {
+    if p is .Int { v: n } { return "$n" }
+    if p is .Str { v: s } { return "\"$s\"" }
+    "NULL"
+}
+
+priv fn format_cell(v: view bsqlite.OwnedVal) -> str {
+    if v.is_null() { return "NULL" }
+    if v.as_i64() is .Some(n) { return "$n" }
+    if v.as_f64() is .Some(f) { return "$f" }
+    if v.as_str() is .Some(s) { return "\"$s\"" }
+    if v.as_blob() is .Some(b) { return "blob(${b.len} bytes)" }
+    "<unprintable text>"
+}
+
+priv fn cell_matches(v: view bsqlite.OwnedVal, expected: model.ParamValue) -> bool {
+    if expected is .Int { v: want } {
+        return v.as_i64() == .Some(want)
+    }
+    if expected is .Str { v: want } {
+        if v.as_str() is .Some(got) { return got == want }
+        return false
+    }
+    v.is_null()
+}
+
+priv fn make_event(conn: u64, step_idx: u64, step: model.Step, status: str, value: str) -> model.TraceEvent {
+    model.TraceEvent {
+        conn: conn,
+        step: step_idx,
+        step_id: step.id.clone(),
+        sql: step.sql.clone(),
+        status: status.clone(),
+        value: value.clone(),
+    }
+}
+
+priv fn best_effort_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match (try db.exec("ROLLBACK")) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn classify_sqlite_error(
+    mut db: bsqlite.Database,
+    mut world: World,
+    conn: u64,
+    step_idx: u64,
+    inst: model.Instance,
+    step: model.Step,
+    kind: StmtKind,
+    e: bsqlite.Error,
+) -> StepReport needs { std.sys.Fs } fails { model.Error } {
+    if e is .Busy {
+        if world.writer_conn is .Some(wc) && wc != conn {
+            return StepReport {
+                event: make_event(conn, step_idx, step, "lock_wait", "busy"),
+                kind: .LockWait,
+                reason: "",
+            }
+        }
+        let in_tx = if conn == 0 { world.c0.in_tx } else { world.c1.in_tx }
+        let has_read = if conn == 0 { world.c0.has_read } else { world.c1.has_read }
+        let has_write = if conn == 0 { world.c0.has_write } else { world.c1.has_write }
+        let write_or_commit = kind is .OtherWrite || kind is .Commit
+        if in_tx && has_read && !has_write && write_or_commit {
+            best_effort_rollback(mut db)
+            return StepReport {
+                event: make_event(conn, step_idx, step, "stale_snapshot", "busy"),
+                kind: .StaleSnapshot,
+                reason: "",
+            }
+        }
+        return StepReport {
+            event: make_event(conn, step_idx, step, "lock_wait", "busy"),
+            kind: .LockWait,
+            reason: "",
+        }
+    }
+    if e is .Constraint {
+        let in_tx = if conn == 0 { world.c0.in_tx } else { world.c1.in_tx }
+        if in_tx || db.is_in_transaction() {
+            best_effort_rollback(mut db)
+        }
+        let reason = bsqlite.error_text(e)
+        return StepReport {
+            event: make_event(conn, step_idx, step, "failed", reason),
+            kind: .TxFailed,
+            reason: reason,
+        }
+    }
+    let text = bsqlite.error_text(e)
+    fail model.err("engine: instance ${inst.name} step ${step.id}: $text")
+}
+
+priv fn perform_action(
+    mut db: bsqlite.Database,
+    mut world: World,
+    conn: u64,
+    step_idx: u64,
+    inst: model.Instance,
+    step: model.Step,
+) -> StepReport needs { std.sys.Fs } fails { model.Error } {
+    if step.when is .Some(when) {
+        let pass = guard_passes(world, conn, when, inst.name, step)?
+        if !pass {
+            return StepReport {
+                event: make_event(conn, step_idx, step, "skipped", ""),
+                kind: .Skipped,
+                reason: "",
+            }
+        }
+    }
+    let kind = classify_sql(step.sql)
+    let ph = count_placeholders(step.sql)
+    let params = build_params(inst, ph, step)?
+
+    if kind is .Query {
+        let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+            let rs = if ph == 0 {
+                db.query(step.sql)?
+            } else {
+                db.query_params(step.sql, params.view_of())?
+            }
+            Result.Ok(rs)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(rows) => {
+                if step.save is .Some(save_name) {
+                    if rows.cell(0, 0) is .Some(cell) {
+                        if cell.as_i64() is .Some(n) {
+                            set_saved(mut world, conn, save_name, n)
+                            mark_read(mut world, conn)
+                            return StepReport {
+                                event: make_event(conn, step_idx, step, "ok", "$n"),
+                                kind: .Ok,
+                                reason: "",
+                            }
+                        }
+                    }
+                    fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' requires an integer first cell of the first row")
+                }
+                let count = rows.len()
+                mark_read(mut world, conn)
+                return StepReport {
+                    event: make_event(conn, step_idx, step, "ok", "rows=$count"),
+                    kind: .Ok,
+                    reason: "",
+                }
+            }
+            .Err(e) => return classify_sqlite_error(mut db, mut world, conn, step_idx, inst, step, kind, e)?,
+        }
+    }
+
+    if step.save is .Some(save_name) {
+        fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' is only valid on row-returning steps")
+    }
+
+    if kind is .OtherWrite {
+        let res: Result<i64, bsqlite.Error> = try {
+            let changes = if ph == 0 {
+                let outcome = db.exec(step.sql)?
+                outcome.changes
+            } else {
+                db.exec_params(step.sql, params.view_of())?
+            }
+            Result.Ok(changes)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(changes) => {
+                let in_tx = if conn == 0 { world.c0.in_tx } else { world.c1.in_tx }
+                if in_tx {
+                    if conn == 0 {
+                        world.c0.has_write = true
+                    } else {
+                        world.c1.has_write = true
+                    }
+                    world.writer_conn = .Some(conn)
+                }
+                return StepReport {
+                    event: make_event(conn, step_idx, step, "ok", "changes=$changes"),
+                    kind: .Ok,
+                    reason: "",
+                }
+            }
+            .Err(e) => return classify_sqlite_error(mut db, mut world, conn, step_idx, inst, step, kind, e)?,
+        }
+    }
+
+    // BEGIN / COMMIT / ROLLBACK / savepoint controls.
+    let res: Result<(), bsqlite.Error> = try {
+        if ph == 0 {
+            let _ = db.exec(step.sql)?
+        } else {
+            let _ = db.exec_params(step.sql, params.view_of())?
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(_) => {
+            if kind is .BeginDeferred {
+                reset_tx_state(mut world, conn, true)
+            } else if kind is .BeginImmediate || kind is .BeginExclusive {
+                reset_tx_state(mut world, conn, true)
+                world.writer_conn = .Some(conn)
+            } else if kind is .Commit || kind is .Rollback {
+                reset_tx_state(mut world, conn, false)
+                if world.writer_conn == .Some(conn) {
+                    world.writer_conn = .None
+                }
+            }
+            StepReport {
+                event: make_event(conn, step_idx, step, "ok", "ok"),
+                kind: .Ok,
+                reason: "",
+            }
+        }
+        .Err(e) => classify_sqlite_error(mut db, mut world, conn, step_idx, inst, step, kind, e)?,
+    }
+}
+
+// --- template construction ---------------------------------------------------
+
+priv fn remove_stale_template_files() needs { std.sys.Fs } {
+    for path in ["/bw-template.db", "/bw-template.db-wal", "/bw-template.db-shm", "/bw-template.db-journal"] {
+        match (try std.sys.Fs.remove(path)) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+}
+
+priv fn exec_template_stage(mut db: bsqlite.Database, sql: str, stage: str) -> () needs { std.sys.Fs } fails { model.Error } {
+    let outcome = try {
+        db.exec(sql)?
+    } catch { e => fail model.err("engine: template $stage failed: ${bsqlite.error_text(e)}") }
+    let _ = outcome
+}
+
+priv fn build_template_db(s: model.Scenario) -> () needs { std.sys.Fs } fails { model.Error } {
+    let db = try {
+        bsqlite.Database.open_writer("/bw-template.db", "/")?
+    } catch { e => fail model.err("engine: template open failed: ${bsqlite.error_text(e)}") }
+    defer bsqlite.Database.close(move db)
+    exec_template_stage(mut db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;", "setup")?
+    if s.schema_sql.len() != 0 {
+        exec_template_stage(mut db, s.schema_sql, "schema")?
+    }
+    if s.data_sql.len() != 0 {
+        exec_template_stage(mut db, s.data_sql, "data")?
+    }
+    exec_template_stage(mut db, "PRAGMA wal_checkpoint(TRUNCATE)", "checkpoint")?
+}
+
+// --- plan execution ----------------------------------------------------------
+
+priv fn find_template_index(s: model.Scenario, name: str) -> Option<u64> {
+    for i in 0..s.templates.len() {
+        if s.templates[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn run_writers(s: model.Scenario, path: str, plan: Vec<model.Action>) -> PlanRun needs { std.sys.Fs } fails { model.Error } {
+    let db0 = try {
+        bsqlite.Database.open_writer(path, "/")?
+    } catch { e => fail model.err("engine: open writer 0 for $path failed: ${bsqlite.error_text(e)}") }
+    defer bsqlite.Database.close(move db0)
+    let db1 = try {
+        bsqlite.Database.open_writer(path, "/")?
+    } catch { e => fail model.err("engine: open writer 1 for $path failed: ${bsqlite.error_text(e)}") }
+    defer bsqlite.Database.close(move db1)
+    bsqlite.Database.set_busy_timeout(mut db0, std.time.millis(0))
+    bsqlite.Database.set_busy_timeout(mut db1, std.time.millis(0))
+
+    let world = new_world()
+    let trace: Vec<model.TraceEvent> = []
+    for action in plan {
+        let conn = action.conn
+        let step_idx = action.step
+        if conn >= 2 || conn >= s.instances.len() {
+            fail model.err("engine: plan action references invalid instance $conn")
+        }
+        let inst = s.instances[conn]
+        let .Some(ti) = find_template_index(s, inst.template) else {
+            fail model.err("engine: instance ${inst.name} references unknown template '${inst.template}'")
+        }
+        let step_count = s.templates[ti].steps.len()
+        if step_idx >= step_count {
+            fail model.err("engine: instance ${inst.name} step $step_idx is out of range (template '${inst.template}' has $step_count steps)")
+        }
+        let step = s.templates[ti].steps[step_idx]
+        let report = if conn == 0 {
+            perform_action(mut db0, mut world, 0, step_idx, inst, step)?
+        } else {
+            perform_action(mut db1, mut world, 1, step_idx, inst, step)?
+        }
+        let outcome_kind = report.kind
+        let reason = report.reason
+        trace.push(report.event)
+        match outcome_kind {
+            .Ok | .Skipped => (),
+            .LockWait => return PlanRun.LockWait { conn: conn, step: step_idx, trace: trace },
+            .StaleSnapshot => return PlanRun.StaleSnapshot { conn: conn, step: step_idx, trace: trace },
+            .TxFailed => return PlanRun.TxFailed { conn: conn, step: step_idx, reason: reason, trace: trace },
+        }
+    }
+
+    let open0 = world.c0.in_tx || db0.is_in_transaction()
+    let open1 = world.c1.in_tx || db1.is_in_transaction()
+    if open0 || open1 {
+        if open0 { best_effort_rollback(mut db0) }
+        if open1 { best_effort_rollback(mut db1) }
+        let offending = if open0 { 0u64 } else { 1u64 }
+        return PlanRun.TxFailed {
+            conn: offending,
+            step: 0u64,
+            reason: "uncommitted transaction at end of schedule",
+            trace: trace,
+        }
+    }
+    PlanRun.Quiescent { trace: trace }
+}
+
+priv fn evaluate_invariants(s: model.Scenario, path: str) -> Vec<model.InvariantViolation> needs { std.sys.Fs } fails { model.Error } {
+    let db = try {
+        bsqlite.Database.open(path)?
+    } catch { e => fail model.err("engine: open reader for $path failed: ${bsqlite.error_text(e)}") }
+    defer bsqlite.Database.close(move db)
+    let violations: Vec<model.InvariantViolation> = []
+    for inv in s.invariants {
+        let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+            let rows = db.query(inv.sql)?
+            Result.Ok(rows)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(rows) => {
+                if inv.kind is .Empty {
+                    let n = rows.len()
+                    if n != 0 {
+                        violations.push(model.InvariantViolation {
+                            id: inv.id.clone(),
+                            description: inv.description.clone(),
+                            sql: inv.sql.clone(),
+                            got: "${n} rows",
+                            expected: "0 rows",
+                        })
+                    }
+                } else if inv.kind is .Scalar { expected } {
+                    let matched = false
+                    let got = "no rows"
+                    if rows.len() != 0 {
+                        if rows.cell(0, 0) is .Some(cell) {
+                            got = format_cell(cell)
+                            if cell_matches(cell, expected) { matched = true }
+                        }
+                    }
+                    if !matched {
+                        violations.push(model.InvariantViolation {
+                            id: inv.id.clone(),
+                            description: inv.description.clone(),
+                            sql: inv.sql.clone(),
+                            got: got,
+                            expected: format_param(expected),
+                        })
+                    }
+                }
+            }
+            .Err(e) => {
+                let text = bsqlite.error_text(e)
+                fail model.err("engine: invariant ${inv.id} query failed: $text")
+            }
+        }
+    }
+    violations
+}
+
 /// Build the scenario's seeded WAL database in MemFs and return its main-file bytes.
 pub fn create_template(s: model.Scenario) -> Vec<u8> needs { std.sys.Fs } fails { model.Error } {
-    let _ = s
-    fail .Message { msg: "engine not implemented yet" }
+    remove_stale_template_files()
+    build_template_db(s)?
+    let bytes = try {
+        std.sys.Fs.read("/bw-template.db")?
+    } catch { e => fail model.err("engine: read template /bw-template.db failed: $e") }
+    bytes
 }
 
 /// Execute a replay plan on two fresh bsqlite connections and evaluate invariants at quiescence.
 pub fn evaluate_plan(s: model.Scenario, template: Vec<u8>, plan: Vec<model.Action>, run_id: u64) -> model.EvalOutcome needs { std.sys.Fs } fails { model.Error } {
-    let _ = s
-    let _ = template
-    let _ = plan
-    let _ = run_id
-    fail .Message { msg: "engine not implemented yet" }
+    let path = "/bw-run-${run_id}.db"
+    let _ = try {
+        std.sys.Fs.write(path, template)?
+    } catch { e => fail model.err("engine: write run database $path failed: $e") }
+    let run = run_writers(s, path, plan)?
+    match run {
+        .LockWait { conn, step, trace } => model.EvalOutcome.LockWait { conn: conn, step: step, trace: trace },
+        .StaleSnapshot { conn, step, trace } => model.EvalOutcome.StaleSnapshot { conn: conn, step: step, trace: trace },
+        .TxFailed { conn, step, reason, trace } => model.EvalOutcome.TxFailed { conn: conn, step: step, reason: reason, trace: trace },
+        .Quiescent { trace } => {
+            let violations = evaluate_invariants(s, path)?
+            model.EvalOutcome.Completed { violations: violations, trace: trace }
+        }
+    }
 }
