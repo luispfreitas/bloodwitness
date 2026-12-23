@@ -94,8 +94,8 @@ Validation messages must be specific, e.g. `scenario: [[instances]] must contain
 entries (found 1)` and include template/step context for SQL restrictions. Unsupported SQL
 is diagnosed by the engine at setup/execution time, never skipped silently.
 
-Canonical examples: `examples/booking.toml` (autocommit check-then-insert, 2-step template,
-3 total? no: 2 steps per instance = 4 total, C(4,2)=6 interleavings, 4 of them fail) and
+Canonical examples: `examples/booking.toml` (autocommit check-then-insert, 2 steps per
+instance = 4 total, C(4,2)=6 interleavings, 4 of them fail) and
 `examples/booking_fixed.toml` (BEGIN IMMEDIATE + COMMIT, 4 steps per instance = 8 total,
 C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules, 0 findings).
 
