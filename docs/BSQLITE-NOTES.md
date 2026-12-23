@@ -63,6 +63,8 @@ Accepted through `query`/`query_params`/`exec`/`exec_params` as noted:
 | `INSERT OR IGNORE` / `REPLACE`, `UPDATE ... WHERE`, `DELETE ... WHERE` | accepted |
 | `INSERT ... SELECT`, `INSERT ... DEFAULT VALUES` | accepted |
 | `UPDATE ... SET x = (SELECT ...)` correlated scalar subquery | accepted |
+| correlated scalar subquery in `WHERE` with `sum(x)` or `count(*)` | accepted |
+| the same with `coalesce(sum(x), 0)` | `Unsupported`; use `LEFT JOIN ... GROUP BY ... HAVING` |
 | `INSERT/UPDATE/DELETE ... RETURNING` via `exec` and `exec_params` | accepted; `exec` returns `changes=1, rows=1` |
 | `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` | accepted by bsqlite, but rejected in scenarios (§13) |
 | `PRAGMA ...` via `exec` (e.g. `PRAGMA table_info(t)`, `wal_checkpoint(TRUNCATE)`) | accepted; result rows discarded (`rows=0`) |

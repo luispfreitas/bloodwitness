@@ -17,6 +17,7 @@ Keep the pin (`toolchain: "0.0.19"` in `package.blood`; `package.lock` pins `tom
 
 | Command | Purpose |
 |---|---|
+| `blood pkg fetch` | Fetch the locked packages. Needed once on a fresh clone: the other commands refuse to run without it. |
 | `blood check` | Type, ownership, and capability checks. |
 | `blood lint` | Lints; keep the tree lint-clean. |
 | `blood test` | Run Blood tests (sibling `*_tests.blood` plus 1-hop callers). Focused: `blood test src/explore.blood` or `blood test -k NAME`. Exits **2** when a target matches zero tests. |
@@ -27,7 +28,7 @@ Keep the pin (`toolchain: "0.0.19"` in `package.blood`; `package.lock` pins `tom
 | `./bloodwitness check examples/booking.toml` | Canonical demo check: verified finding, exit 1. |
 | `./bloodwitness check examples/booking_fixed.toml` | Canonical fixed check: clean, exit 0. |
 
-Native builds need Clang 16+ (`$BLOOD_CC` overrides the compiler). Blood's prebuilt toolchains target macOS 15+ arm64, Linux x86-64-v3, and Linux arm64 where an archive exists; Windows is experimental upstream. The compiler fetches pinned packages into `.blood/` (gitignored, large) on first use.
+Native builds need Clang 16+ (`$BLOOD_CC` overrides the compiler). Blood's prebuilt toolchains target macOS 15+ arm64, Linux x86-64-v3, and Linux arm64 where an archive exists; Windows is experimental upstream. `blood pkg fetch` puts the pinned packages into `.blood/` (gitignored, large).
 
 ## Architecture and file map
 
@@ -38,18 +39,19 @@ Native builds need Clang 16+ (`$BLOOD_CC` overrides the compiler). Blood's prebu
 | `src/engine.blood` | `create_template(s)`: builds the seeded WAL template DB in ambient `Fs` (MemFs in CLI) at `/bw-template.db`, runs `PRAGMA wal_checkpoint(TRUNCATE)` before closing (bsqlite `Database.close` does not checkpoint), and returns self-contained main-file bytes. `evaluate_plan(s, template, plan, run_id)`: runs a plan on two fresh writer connections at `/bw-run-<run_id>.db`, classifies `.Busy`/`.Constraint`/errors, treats `PRAGMA` steps as `exec` (rows discarded), tracks transaction state, holds a deferred `BEGIN` back until the connection's next statement, evaluates invariants at quiescence. |
 | `src/explore.blood` | `run_check(s, max_schedules_override)`: serial oracle (each instance alone + both serial orders), bounded enumeration of canonical interleavings, greedy shrink of the first failing plan, report fields. |
 | `src/repro.blood` | `replay_token(plan)` / `parse_token(token)`: strict deterministic `bw1:` token. `emit_python(s, plan, expected_ids)`: standalone stdlib Python repro. `stock_verify(source, probe_path, ...)`: write the probe (CLI uses `.blood/verify.py`), run Python with bounded timeout, verify exit 1 + marker. |
-| `src/init.blood` | `initcmd.render_scenario(trace_text, name)`: text/JSON trace → parseable scenario TOML with inferred templates and placeholder invariant. |
+| `src/init.blood` | `initcmd.render(input)`: schema/data SQL files and/or a text/JSON trace → scenario TOML that always parses, with inferred templates, `"TODO"` params, and a placeholder invariant. |
 | `src/report.blood` | Text and JSON report rendering; error JSON; JSON escaping (backslash, quote, control chars, newlines). |
 | `src/main.blood` | CLI entry and exit codes (`check`, `replay`, `init`, help/version). |
 | `src/*_tests.blood` | Blood tests colocated with their modules; use `provide { std.sys.MemFs }` where DB/Fs is needed. |
 | `examples/` | Canonical `booking.toml` / `booking_fixed.toml`; `oversell*`, `ledger*`, `job_queue*`, `lost_update*`, `stale_snapshot.toml`. |
-| `templates/invariants/` | Copy-paste invariant TOML snippets (`no_overlap.toml`, `non_negative.toml`, `row_count_preserved.toml`, `unique_claim.toml`). |
+| `templates/invariants/` | Copy-paste invariant TOML snippets (`no_overlap.toml`, `non_negative.toml`, `row_count_preserved.toml`, `unique_claim.toml`, `total_matches_rows.toml`, `limit_respected.toml`). `tests/host/test_init.py` runs each one. |
 | `tests/host/` | Python host tests: stock-`sqlite3` evidence, engine-vs-stock differential tests, bsqlite probes, verification checks. |
 | `scripts/` | Demo script (if present) and sample traces (`scripts/fixtures/trace.txt`, `trace.json`). |
 | `docs/` | `DESIGN.md` (contract), `BSQLITE-NOTES.md` (bsqlite subset/probe notes), `VERIFICATION.md` (verification report). |
 | `package.blood`, `package.lock` | Package manifest (toolchain pin, `toml` and `bsqlite` deps with caps) and lock. |
 | `skills/bloodwitness/SKILL.md` | Short agent-skill snippet for using the CLI in other projects. |
-| `.github/workflows/ci.yml` | Example CI workflow (no publishing; uses Blood's `setup-blood` action). |
+| `action.yml` | Reusable GitHub Action: builds bloodwitness and checks the caller's scenarios. |
+| `.github/workflows/ci.yml` | CI: every gate below, then a test of `action.yml`. No publishing. |
 
 Pipeline (CLI `check`): `scenario.load` → (inside `provide { std.sys.MemFs }`) `engine.create_template` → serial oracle → bounded interleavings → greedy shrink → `repro.emit_python` → `repro.stock_verify` via local Python → only if verified, write `--repro` path and report finding (exit 1); otherwise `unverified` (exit 2). Clean results are `clean`, `bounded_clean`, or `stale_aborts` (exit 0). Serial-oracle failures are `serial_bug` (exit 2).
 
@@ -72,7 +74,7 @@ Authoritative rules: [`docs/DESIGN.md`](docs/DESIGN.md) §1. In brief:
 2. **A serial-oracle failure is not a concurrency finding.** If an instance alone or either serial order fails/violates an invariant, the scenario or invariant is buggy: `status: "serial_bug"`, populate `serial_failures`, emit no finding, explore zero schedules, exit 2. Do not shrink or report such a case.
 3. **Claim wording is part of the product.** Say "bounded schedule exploration (N of M interleavings, depth d)" and "reproduces on stock SQLite 3.x". Never claim proofs, exhaustive correctness, "SQLite-faithful", or "Jepsen"-style results. Text and JSON must clearly say **BOUNDED** when the schedule cap is hit (exit stays 0). Clean means "no invariant violation in the explored schedules".
 4. **Lock-wait vs. stale snapshot classification.** bsqlite exposes only one `.Busy` variant without extended error codes, so classification is explicit and heuristic:
-   - Other connection holds `writer_conn` and this step hits `.Busy` (e.g. contended `BEGIN IMMEDIATE`, autocommit write) → `EvalOutcome.LockWait`; the explorer folds this candidate into the equivalent post-commit order. This models busy-wait/retry; a bare `busy_timeout=0` app would instead see a `database is locked` error.
+   - Other connection holds `writer_conn` and this step hits `.Busy` (e.g. contended `BEGIN IMMEDIATE`, autocommit write) → `EvalOutcome.LockWait`; the explorer folds this candidate into the equivalent post-commit order. This models an app that waits for the lock; a bare `busy_timeout=0` app would instead see a `database is locked` error, and so does, whatever the timeout, a transaction that has already read (`docs/DESIGN.md` §2).
    - This connection is inside an explicit transaction with `has_read && !has_write` and a write or `COMMIT` hits `.Busy` → best-effort `ROLLBACK`, `EvalOutcome.StaleSnapshot` (terminal; counted in `stale_snapshots`). With `on_stale_snapshot = "report"` the status is `stale_aborts` (exit 0), with `retry` it is only counted, and with `fail` the first abort becomes the finding `sqlite_busy_snapshot`, stock-verified like any other. Never print a plain CLEAN for a `report` scenario with aborts.
    - SQLite takes a deferred transaction's snapshot at the first statement that uses the database; bsqlite 0.0.19 takes it at `BEGIN`. Keep the held-back `BEGIN` (`flush_begin`) unless a newer bsqlite fixes this and the differential tests pass without it.
    - Any other `.Busy` (e.g. untracked contended `BEGIN IMMEDIATE`) → `LockWait`.
@@ -106,7 +108,7 @@ Read the `blood` skill or docs that ship with the toolchain before writing Blood
 
 - **Blood tests:** cover parsing/validation, engine classification (`Completed`, `LockWait`, `StaleSnapshot`, `TxFailed`), serial oracle vs. concurrency findings, bounded caps, shrink, token round-trips, emitted Python, `init`, report/JSON escaping, and CLI argument/exit-code behavior. Keep tests deterministic and reasonably fast. Run focused (`blood test src/<module>.blood`) while editing, and full `blood test` before handing off.
 - **Host tests:** under `tests/host/`, using Python 3.11+ (`tomllib`) and stock `sqlite3`. They prove bundled scenarios reproduce on stock SQLite, check fixed scenarios stay clean (including lock behavior), and exercise generated `repro.py` files. Run `python3 tests/host/run_host_tests.py` after `blood build --release` (`test_examples.py` and `test_differential.py` look for `./bloodwitness` or `BLOODWITNESS_BIN`; `test_stock_repro.py` is standalone), or run an individual file directly. Tests must not need network access.
-- **CI example:** `.github/workflows/ci.yml` runs Blood checks/tests/build, host tests, and example checks; it is an example and was not executed when written.
+- **CI:** `.github/workflows/ci.yml` runs the Blood gates, host tests, demo, example checks, and `action.yml` on `ubuntu-24.04`. `docs/VERIFICATION.md` §10 records how to run it locally with `act` and what has run where.
 
 ## Definition of done
 

@@ -685,3 +685,114 @@ path on a fresh local instance.
   directory. The kill/park rule was not triggered; external validation supports continuing
   the plan.
 
+
+---
+
+## 10. Agent skill, CI, and `init` (2026-12-23)
+
+### 10.1 Agent skill trials
+
+Each trial gave a fresh headless coding agent (Claude Code, Sonnet 5.6) a small application in its
+own repository, the skill file, `bloodwitness` on `PATH`, and one request: check whether this
+operation has a concurrency bug. The agent did not see this repository's docs or any hint about
+the expected answer. The applications were written for the trials, so this shows that the skill
+can be followed, not how well it works on real code bases.
+
+| Round, skill text | Application | Expected | Agent's result |
+|---|---|---|---|
+| 1, original | coupons: read, check, write in autocommit | bug | finding, reproduced on stock SQLite |
+| 1, original | wallet: the same shape under `BEGIN IMMEDIATE` | no violation | clean, with controls |
+| 1, original | job queue: better-sqlite3 transaction, plain `BEGIN` | stale aborts | `stale_aborts`, explained correctly |
+| 2, rewritten | desk booking: `SELECT` before Python's implicit `BEGIN` | bug | finding, reproduced on stock SQLite |
+| 2, rewritten | stock: conditional `UPDATE` and `rowcount` | no violation | clean, with a control that fails |
+| 2, rewritten | counter: SQL race behind an in-process lock | race that the lock hides | reported as a weakness that holds for one process, not as a live bug |
+| 3, current | library checkout: plain `BEGIN` with a retry wrapper, 12 tables | no violation, retries needed | clean with `retry`, aborts shown with `fail`, controls that fail |
+
+All seven conclusions were right and none overclaimed. What went wrong on the way, and what changed:
+
+- One agent searched the file system from `/` for the tool. The skill now says where to look and
+  when to ask.
+- The skill linked to repository files that a copied skill does not have. It is now self-contained.
+- The example had no `BEGIN` and no instance params, and nothing said what each driver sends. Both
+  are there now.
+- The suggested "total matches rows" query used `coalesce(sum(...))` in a correlated subquery, which
+  bsqlite refuses. It is now a join.
+- Nothing said how to check that a clean result means anything. The skill now asks for a control:
+  remove the protection and expect a finding. The first wording was wrong for a single conditional
+  `UPDATE` and was corrected after round 2.
+- The text about lock waits was wrong for a transaction that has already read (§10.4).
+
+**Not shown:** no agent used `init`, not even in rounds 2 and 3, where `init --schema` existed and the
+skill recommended it. They wrote the TOML by hand from the skill's example. `init` is covered by
+tests only.
+
+### 10.2 CI workflow and action
+
+The earlier `ci.yml` had never run, and it was broken: on a fresh clone every `blood` command
+refuses to run before `blood pkg fetch`. The workflow, the action, the demo script, and the build
+instructions now include it.
+
+`ci.yml` was run locally with [`act`](https://github.com/nektos/act) 0.2.99 on rootless Podman, from
+a clean clone of this tree, in an Ubuntu 24.04 image with Clang 18.1.3, Python 3.12.3, and SQLite
+3.45.1. This runs the real upstream `setup-blood` action at the pinned commit, which downloads and
+installs Blood 0.0.19.
+
+| Job | Result with `act` |
+|---|---|
+| `test` | passed: `pkg fetch`, `check`, `lint`, 92 Blood tests, release build, 30 host tests, verifier 26 passed / 1 skipped, demo, example checks |
+| `action` | passed: the clean scenarios pass, `examples/booking.toml` makes the action fail, and the repro it leaves in the runner's temporary directory exits 1 |
+
+To repeat it, build an image that adds Clang to `act`'s Ubuntu image, then run each job from a fresh
+clone (`DOCKER_HOST` points at the Podman or Docker socket):
+
+```sh
+printf '%s\n' 'FROM docker.io/catthehacker/ubuntu:act-24.04' \
+  'RUN apt-get update && apt-get install -y clang-18 && ln -s /usr/bin/clang-18 /usr/local/bin/clang' \
+  | podman build -t localhost/bw-act-24.04 -
+act push -j test --pull=false --container-daemon-socket - -P ubuntu-24.04=localhost/bw-act-24.04
+act push -j action --pull=false --container-daemon-socket - -P ubuntu-24.04=localhost/bw-act-24.04
+```
+
+`actionlint` reports nothing on `ci.yml`.
+
+**Not verified:**
+
+- Nothing has run on GitHub's own runners. The remote runs so far were refused before they started,
+  because of the account's billing or spending limit. The `act` image is not GitHub's runner image,
+  and `act` replaces the cache service with its own.
+- The action was used as `uses: ./`. The form for other repositories,
+  `uses: luispfreitas/bloodwitness@<ref>`, has not been tried.
+- Only Linux x86-64 was run.
+
+The runner is pinned to `ubuntu-24.04`. `ubuntu-22.04` has Clang 15 at most and Blood needs 16. A
+binary built on 24.04 needs glibc 2.38, so it does not start on 22.04 either; it was tried there.
+
+### 10.3 `init` and invariant templates
+
+`init` takes `--schema` and `--data`, warns when the engine cannot load them, and checks that its own
+output parses. `check` warns while the placeholder invariant or `"TODO"` params are left. Setup errors
+now name the failing statement instead of quoting the start of the script. `tests/host/test_init.py`
+covers these from the command line, including a schema that leads to a stock-verified finding, and
+runs each of the six files in `templates/invariants/` against data that satisfies it and data that
+breaks it.
+
+### 10.4 Known gap in the lock-wait model
+
+A transaction that has read and then writes while another connection holds the write lock fails at
+once in SQLite, even with a busy timeout (measured on 3.54.1 with a timeout of 1 s: 0.00 s, against
+the full second for `BEGIN IMMEDIATE`, an autocommit write, and a transaction that writes first).
+bloodwitness folds that schedule as a lock wait. The error normally still shows up as a stale abort
+in the post-commit order, but if the lock holder commits no change the result is `clean`. This is
+documented in the README limitations, `docs/DESIGN.md` §2, and the skill. It is not fixed.
+
+### 10.5 Results on this tree
+
+Same host as §8 (Python 3.14.10, SQLite 3.54.1):
+
+- `blood check` and `blood lint` → exit 0 (1 project advice, the same as before).
+- `blood test` → 92 passed, 0 failed.
+- `blood build --release` → exit 0; 6,293,856 bytes.
+- `python3 tests/host/run_host_tests.py` → 30 unittest tests OK; verifier 26 passed, 0 failed,
+  1 skipped. With `BLOODWITNESS_RUN_SLOW=1`: 27 passed, 0 failed, 0 skipped.
+- `BLOODWITNESS_FUZZ=2000 python3 tests/host/test_differential.py` → OK.
+- `scripts/demo.sh` and `tests/host/probe_bsqlite_semantics.py` → exit 0.
