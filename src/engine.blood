@@ -12,6 +12,7 @@ priv enum StmtKind {
     Rollback,
     OtherTx,
     OtherWrite,
+    Pragma,
 }
 
 @derive(Copy)
@@ -104,8 +105,14 @@ priv fn word_is(word: str, want: str) -> bool {
 
 priv fn classify_sql(sql: str) -> StmtKind {
     let (w, p) = read_sql_word(sql, 0)
-    if word_is(w, "SELECT") || word_is(w, "WITH") || word_is(w, "VALUES") || word_is(w, "PRAGMA") {
+    if word_is(w, "SELECT") || word_is(w, "WITH") || word_is(w, "VALUES") {
         return .Query
+    }
+    if word_is(w, "PRAGMA") {
+        // Locked bsqlite v0.0.19 executes PRAGMA through `exec` and rejects it
+        // through `query`; treat it as a non-row-returning step so it never
+        // marks a read snapshot and its result rows are discarded.
+        return .Pragma
     }
     if word_is(w, "BEGIN") {
         let (w2, _) = read_sql_word(sql, p)
@@ -424,6 +431,25 @@ priv fn perform_action(
 
     if step.save is .Some(save_name) {
         fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' is only valid on row-returning steps")
+    }
+
+    if kind is .Pragma {
+        let res: Result<(), bsqlite.Error> = try {
+            if ph == 0 {
+                let _ = db.exec(step.sql)?
+            } else {
+                let _ = db.exec_params(step.sql, params.view_of())?
+            }
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => return StepReport {
+                event: make_event(conn, step_idx, step, "ok", "ok"),
+                kind: .Ok,
+                reason: "",
+            },
+            .Err(e) => return classify_sqlite_error(mut db, mut world, conn, step_idx, inst, step, kind, e)?,
+        }
     }
 
     if kind is .OtherWrite {

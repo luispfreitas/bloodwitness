@@ -105,9 +105,12 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
   Fs in the CLI). Use `Database.open_writer("/bw-template.db", "/")`, execute
   `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then `s.schema_sql`, then
   `s.data_sql` (non-empty parts). Any SQLite error becomes a `model.Error.Message` with
-  the stage (`schema`, `data`) and `bsqlite.error_text`. Close the writer and return the
-  main file bytes via `std.sys.Fs.read`. Check that read errors are converted to
-  `model.Error`.
+  the stage (`schema`, `data`) and `bsqlite.error_text`. **Checkpoint before closing**:
+  `bsqlite`'s `Database.close` does not checkpoint the WAL, so committed schema/data
+  would otherwise live only in `-wal` and copying just the main file would fail. Execute
+  `PRAGMA wal_checkpoint(TRUNCATE)` (stage `checkpoint`), then close the writer and return
+  the self-contained main file bytes via `std.sys.Fs.read`. Check that read errors are
+  converted to `model.Error`.
 - `evaluate_plan(s, template, plan, run_id)` writes `template` to
   `/bw-run-<run_id>.db`, opens two writer connections on it with `busy_timeout=0` and
   scratch `"/"`, and executes `plan` actions in order. Each action `{conn, step}` executes
@@ -116,9 +119,11 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
   `Database` (linear values must be consumed).
 - Classification of each step before execution:
   - leading keyword (after whitespace/comments, case-insensitive) determines row-returning:
-    `SELECT`, `WITH`, `VALUES` (and `PRAGMA` treated as row-returning if it produces rows);
-    everything else is non-row-returning. `INSERT ... RETURNING` is executed with `exec`
-    (no capture); use `save` only on row-returning steps.
+    `SELECT`, `WITH`, `VALUES`. `PRAGMA` is executed through `exec` as a non-row-returning
+    step with its result rows discarded (the locked bsqlite 0.0.19 package rejects PRAGMA
+    through `query`); it never marks a read snapshot. Everything else is non-row-returning.
+    `INSERT ... RETURNING` is executed with `exec` (no capture); use `save` only on
+    row-returning steps.
   - transaction state is tracked per connection (also use `Database.is_in_transaction`
     where helpful): explicit transaction opened by `BEGIN`/`BEGIN DEFERRED/IMMEDIATE/EXCLUSIVE`;
     `has_read` set when a row-returning step succeeds inside an explicit transaction;
@@ -170,11 +175,12 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
    (validated <= max_depth).
 2. Build template once with `engine.create_template(s)`.
 3. **Serial oracle** (fresh DB each evaluation; run IDs from a local counter starting at 0):
-   - Single-instance: for each instance i, replay its own steps alone on connection 0
-     (`Action { conn: 0, step: s }` for s in 0..len(template_i)). If that evaluation is
-     not `Completed` (e.g. open tx, error, constraint) or has violations, record a
-     `SerialFailure` with order `"single:<instance name>"` (and violations; for non-
-     completed/error use a synthetic violation with id `"serial"` and detail in got).
+   - Single-instance: for each instance i, replay its own steps alone on connection i
+     (`Action { conn: i, step: s }` for s in 0..len(template_i)) so the engine selects
+     that instance's own template and params. If that evaluation is not `Completed`
+     (e.g. open tx, error, constraint) or has violations, record a `SerialFailure` with
+     order `"single:<instance name>"` (and violations; for non-completed/error use a
+     synthetic violation with id `"serial"` and detail in got).
    - Serial orders for 2 instances: `[0,1]` (conn0 all steps then conn1 all steps) and
      `[1,0]`, same fresh DB. Record failures with order `"serial:<name0>-><name1>"`, etc.
    - `single_instance_tested = 2`, `serial_orders_tested = 2`.
