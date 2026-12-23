@@ -1,18 +1,688 @@
 namespace scenario
 
-/// Parse and validate a scenario.toml document.
-pub fn parse(text: str) -> model.Scenario fails { model.Error } {
-    let _ = text
-    fail .Message { msg: "scenario parser not implemented yet" }
-}
-
 /// Read and parse a scenario.toml from the ambient filesystem.
 pub fn load(path: str) -> model.Scenario needs { std.sys.Fs } fails { model.Error } {
     let text: str = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { .. } => fail .Message { msg: "cannot read scenario file: $path" }
-        std.Malformed { .. } => fail .Message { msg: "scenario file is not valid UTF-8: $path" }
+        std.sys.IoError { .. } => fail .Message { msg: "scenario: cannot read scenario file '$path'" }
+        std.Malformed { .. } => fail .Message { msg: "scenario: scenario file is not valid UTF-8: $path" }
     }
     parse(text)?
+}
+
+/// Parse and validate a scenario.toml document.
+pub fn parse(text: str) -> model.Scenario fails { model.Error } {
+    let root: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail .Message {
+            msg: "scenario: TOML parse error at line $line, column $col: $msg"
+        }
+    }
+    parse_root(root)?
+}
+
+// ---------------------------------------------------------------------------
+// Small TOML access helpers
+// ---------------------------------------------------------------------------
+
+priv fn type_name(val: toml.Value) -> str {
+    match val {
+        toml.Value.Str { .. } => "string",
+        toml.Value.Int { .. } => "integer",
+        toml.Value.Float { .. } => "float",
+        toml.Value.Bool { .. } => "boolean",
+        toml.Value.DateTime { .. } => "datetime",
+        toml.Value.Array { .. } => "array",
+        toml.Value.Table { .. } => "table",
+    }
+}
+
+priv fn key_allowed(key: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == key { return true }
+    }
+    false
+}
+
+priv fn check_unknown_keys(v: toml.Value, allowed: [str], ctx: str) fails { model.Error } {
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                let k: str = entry.key.clone()
+                if !key_allowed(k, allowed) {
+                    fail .Message { msg: "scenario: unknown key '$k' in $ctx" }
+                }
+            }
+        },
+        _ => fail .Message { msg: "scenario: $ctx must be a table" },
+    }
+}
+
+priv fn get_required(v: toml.Value, key: str, ctx: str) -> toml.Value fails { model.Error } {
+    let got: Option<toml.Value> = v.get(key)
+    match got {
+        Option.Some(x) => x,
+        Option.None => fail .Message { msg: "scenario: missing required key '$key' in $ctx" },
+    }
+}
+
+priv fn as_str(val: toml.Value, what: str) -> str fails { model.Error } {
+    if val is toml.Value.Str { v: s } {
+        return s.clone()
+    }
+    fail .Message { msg: "scenario: $what must be a string (found ${type_name(val)})" }
+}
+
+priv fn as_int(val: toml.Value, what: str) -> i64 fails { model.Error } {
+    if val is toml.Value.Int { v: n } {
+        return n
+    }
+    fail .Message { msg: "scenario: $what must be an integer (found ${type_name(val)})" }
+}
+
+priv fn as_table(val: toml.Value, what: str) -> toml.Value fails { model.Error } {
+    if val is toml.Value.Table { .. } {
+        return val.clone()
+    }
+    fail .Message { msg: "scenario: $what must be a table (found ${type_name(val)})" }
+}
+
+priv fn str_field(v: toml.Value, key: str, ctx: str) -> str fails { model.Error } {
+    let got: toml.Value = get_required(v, key, ctx)?
+    as_str(got, "'$key' in $ctx")?
+}
+
+priv fn int_field(v: toml.Value, key: str, ctx: str) -> i64 fails { model.Error } {
+    let got: toml.Value = get_required(v, key, ctx)?
+    as_int(got, "'$key' in $ctx")?
+}
+
+priv fn opt_str_field(v: toml.Value, key: str, default: str, ctx: str) -> str fails { model.Error } {
+    let got: Option<toml.Value> = v.get(key)
+    if got is .Some(x) {
+        as_str(x, "'$key' in $ctx")?
+    } else {
+        default.clone()
+    }
+}
+
+priv fn array_field(v: toml.Value, key: str, ctx: str) -> Vec<toml.Value> fails { model.Error } {
+    let got: toml.Value = get_required(v, key, ctx)?
+    if got is toml.Value.Array { items } {
+        return items.clone()
+    }
+    fail .Message { msg: "scenario: '$key' in $ctx must be an array (found ${type_name(got)})" }
+}
+
+priv fn vec_has_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// SQL scanning helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_sql_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn kw_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    let i: u64 = 0u64
+    while i < ab.len {
+        if ascii_upper_byte(ab[i]) != ascii_upper_byte(bb[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Skip whitespace, line comments (`--`), and block comments (`/* ... */`).
+priv fn skip_sql_ws_comments(sql: str, start: u64) -> u64 {
+    let b: [u8] = sql
+    let n: u64 = b.len
+    let i: u64 = start
+    loop {
+        while i < n && is_sql_space(b[i]) { i += 1u64 }
+        if i + 1u64 < n && b[i] == '-' && b[i + 1u64] == '-' {
+            i += 2u64
+            while i < n && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if i + 1u64 < n && b[i] == '/' && b[i + 1u64] == '*' {
+            i += 2u64
+            loop {
+                if i + 1u64 >= n { i = n; break }
+                if b[i] == '*' && b[i + 1u64] == '/' { i += 2u64; break }
+                i += 1u64
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// Starting at an opening quote byte, return the index just past the closing quote.
+/// Doubled quotes are treated as escapes. Unterminated literals consume to EOF.
+priv fn skip_quoted(b: [u8], start: u64, q: u8) -> u64 {
+    let n: u64 = b.len
+    let i: u64 = start + 1u64
+    loop {
+        if i >= n { break }
+        if b[i] == q {
+            if i + 1u64 < n && b[i + 1u64] == q {
+                i += 2u64
+            } else {
+                i += 1u64
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
+/// Starting at `[`, return the index just past the closing `]` (or EOF).
+priv fn skip_bracket_ident(b: [u8], start: u64) -> u64 {
+    let n: u64 = b.len
+    let i: u64 = start + 1u64
+    loop {
+        if i >= n { break }
+        if b[i] == ']' {
+            i += 1u64
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// The first keyword after leading whitespace/comments (case preserved as written).
+priv fn sql_keyword(sql: str) -> str {
+    let b: [u8] = sql
+    let n: u64 = b.len
+    let start: u64 = skip_sql_ws_comments(sql, 0u64)
+    let i: u64 = start
+    while i < n && is_ascii_alpha(b[i]) { i += 1u64 }
+    if i > start {
+        return sql[start..i].clone()
+    }
+    ""
+}
+
+/// Row-returning statements allowed to carry `save`: SELECT, WITH, VALUES.
+priv fn sql_is_row_query(sql: str) -> bool {
+    let kw: str = sql_keyword(sql)
+    kw_eq(kw, "SELECT") || kw_eq(kw, "WITH") || kw_eq(kw, "VALUES")
+}
+
+/// Validate that SQL is a single non-empty statement, allowing a trailing semicolon
+/// and ignoring semicolons/placeholders inside strings, quoted identifiers, and comments.
+/// Returns the number of positional `?` placeholders.
+priv fn validate_sql(sql: str, ctx: str) -> u64 fails { model.Error } {
+    let b: [u8] = sql
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    let placeholders: u64 = 0u64
+    let has_code: bool = false
+    let done: bool = false
+    while i < n && !done {
+        let c: u8 = b[i]
+        if is_sql_space(c) {
+            i += 1u64
+        } else if c == '-' && i + 1u64 < n && b[i + 1u64] == '-' {
+            i += 2u64
+            while i < n && b[i] != '\n' { i += 1u64 }
+        } else if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+        } else if c == '\'' {
+            has_code = true
+            i = skip_quoted(b, i, '\'')
+        } else if c == '"' {
+            has_code = true
+            i = skip_quoted(b, i, '"')
+        } else if c == '`' {
+            has_code = true
+            i = skip_quoted(b, i, '`')
+        } else if c == '[' {
+            has_code = true
+            i = skip_bracket_ident(b, i)
+        } else if c == '?' {
+            has_code = true
+            placeholders += 1u64
+            i += 1u64
+        } else if c == ';' {
+            let tail: u64 = skip_sql_ws_comments(sql, i + 1u64)
+            if tail < n {
+                fail .Message {
+                    msg: "scenario: $ctx: SQL must contain exactly one statement (found internal ';')"
+                }
+            }
+            done = true
+            i = n
+        } else {
+            has_code = true
+            i += 1u64
+        }
+    }
+    if !has_code {
+        fail .Message { msg: "scenario: $ctx: SQL must not be empty" }
+    }
+    placeholders
+}
+
+// ---------------------------------------------------------------------------
+// Model value helpers
+// ---------------------------------------------------------------------------
+
+priv fn param_value(val: toml.Value, what: str) -> model.ParamValue fails { model.Error } {
+    if val is toml.Value.Int { v: n } {
+        return model.ParamValue.Int { v: n }
+    }
+    if val is toml.Value.Str { v: s } {
+        return model.ParamValue.Str { v: s.clone() }
+    }
+    fail .Message {
+        msg: "scenario: $what must be an integer, string, or null (found ${type_name(val)})"
+    }
+}
+
+priv fn expected_value(val: toml.Value, what: str) -> model.ParamValue fails { model.Error } {
+    if val is toml.Value.Int { v: n } {
+        return model.ParamValue.Int { v: n }
+    }
+    if val is toml.Value.Str { v: s } {
+        return model.ParamValue.Str { v: s.clone() }
+    }
+    if val is toml.Value.Float { .. } {
+        fail .Message {
+            msg: "scenario: $what must be an integer or string, not a float"
+        }
+    }
+    if val is toml.Value.Bool { .. } {
+        fail .Message {
+            msg: "scenario: $what must be an integer or string, not a boolean"
+        }
+    }
+    fail .Message {
+        msg: "scenario: $what must be an integer or string (found ${type_name(val)})"
+    }
+}
+
+priv fn valid_guard_op(op: str) -> bool {
+    op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge"
+}
+
+// ---------------------------------------------------------------------------
+// Section parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_limits(maybe: Option<toml.Value>) -> model.Limits fails { model.Error } {
+    let max_schedules: u64 = 1000u64
+    let max_depth: u64 = 16u64
+    if maybe is .Some(raw) {
+        let tbl: toml.Value = as_table(raw, "limits")?
+        check_unknown_keys(tbl, ["max_schedules", "max_depth"], "limits")?
+        let ms_got: Option<toml.Value> = tbl.get("max_schedules")
+        if ms_got is .Some(x) {
+            let ms: i64 = as_int(x, "'max_schedules' in limits")?
+            if ms <= 0i64 {
+                fail .Message {
+                    msg: "scenario: limits.max_schedules must be greater than 0 (found $ms)"
+                }
+            }
+            if ms > 100000i64 {
+                max_schedules = 100000u64
+            } else {
+                max_schedules = ms.to_u64()
+            }
+        }
+        let md_got: Option<toml.Value> = tbl.get("max_depth")
+        if md_got is .Some(x) {
+            let md: i64 = as_int(x, "'max_depth' in limits")?
+            if md < 2i64 || md > 24i64 {
+                fail .Message {
+                    msg: "scenario: limits.max_depth must be between 2 and 24 (found $md)"
+                }
+            }
+            max_depth = md.to_u64()
+        }
+    }
+    model.Limits { max_schedules: max_schedules, max_depth: max_depth }
+}
+
+priv fn parse_step(item: toml.Value, tname: str, idx: u64) -> (model.Step, u64) fails { model.Error } {
+    let base_ctx: str = "template '$tname' step $idx"
+    let tbl: toml.Value = as_table(item, base_ctx)?
+    check_unknown_keys(tbl, ["id", "sql", "when", "save"], base_ctx)?
+
+    let id_val: str = "s$idx"
+    let id_got: Option<toml.Value> = tbl.get("id")
+    if id_got is .Some(x) {
+        id_val = as_str(x, "'id' in $base_ctx")?
+    }
+    if id_val.trim().is_empty() {
+        fail .Message { msg: "scenario: $base_ctx: step id must not be empty" }
+    }
+    let step_ctx: str = "template '$tname' step $idx (id '$id_val')"
+
+    let sql: str = str_field(tbl, "sql", step_ctx)?
+    if sql.trim().is_empty() {
+        fail .Message { msg: "scenario: $step_ctx: sql must not be empty" }
+    }
+    let placeholders: u64 = validate_sql(sql, step_ctx)?
+
+    let when_opt: Option<model.When> = .None
+    let when_got: Option<toml.Value> = tbl.get("when")
+    if when_got is .Some(raw) {
+        let wctx: str = "$step_ctx when"
+        let wt: toml.Value = as_table(raw, "'when' in $step_ctx")?
+        check_unknown_keys(wt, ["var", "op", "value"], wctx)?
+        let wvar: str = str_field(wt, "var", wctx)?
+        if wvar.trim().is_empty() {
+            fail .Message { msg: "scenario: $wctx: var must not be empty" }
+        }
+        let wop: str = "eq"
+        let op_got: Option<toml.Value> = wt.get("op")
+        if op_got is .Some(ox) {
+            wop = as_str(ox, "'op' in $wctx")?
+        }
+        if !valid_guard_op(wop) {
+            fail .Message {
+                msg: "scenario: $wctx: op '$wop' is invalid (expected one of eq, ne, lt, le, gt, ge)"
+            }
+        }
+        let wval: i64 = int_field(wt, "value", wctx)?
+        when_opt = .Some(model.When { var: wvar, op: wop, value: wval })
+    }
+
+    let save_opt: Option<str> = .None
+    let save_got: Option<toml.Value> = tbl.get("save")
+    if save_got is .Some(x) {
+        let sv: str = as_str(x, "'save' in $step_ctx")?
+        if sv.trim().is_empty() {
+            fail .Message { msg: "scenario: $step_ctx: save must not be empty" }
+        }
+        if !sql_is_row_query(sql) {
+            fail .Message {
+                msg: "scenario: $step_ctx: save is only valid on row-returning steps (SELECT, WITH, or VALUES)"
+            }
+        }
+        save_opt = .Some(sv)
+    }
+
+    (model.Step { id: id_val, sql: sql, when: when_opt, save: save_opt }, placeholders)
+}
+
+priv fn parse_template(item: toml.Value, idx: u64, existing_names: Vec<str>) -> (model.Template, Vec<u64>) fails { model.Error } {
+    let ctx: str = "templates[${idx}]"
+    let tbl: toml.Value = as_table(item, ctx)?
+    check_unknown_keys(tbl, ["name", "steps"], ctx)?
+    let tname: str = str_field(tbl, "name", ctx)?
+    if tname.trim().is_empty() {
+        fail .Message { msg: "scenario: template name in $ctx must not be empty" }
+    }
+    if vec_has_str(existing_names, tname) {
+        fail .Message { msg: "scenario: duplicate template name '$tname'" }
+    }
+    let step_vals: Vec<toml.Value> = array_field(tbl, "steps", "template '$tname'")?
+    if step_vals.len() == 0u64 {
+        fail .Message { msg: "scenario: template '$tname' must contain at least 1 step" }
+    }
+    if step_vals.len() > 16u64 {
+        fail .Message {
+            msg: "scenario: template '$tname' has ${step_vals.len()} steps; at most 16 steps per template are allowed"
+        }
+    }
+    let steps: Vec<model.Step> = []
+    let placeholders: Vec<u64> = []
+    for i in 0..step_vals.len() {
+        let res: (model.Step, u64) = parse_step(step_vals[i], tname, i)?
+        let (step, ph) = res
+        steps.push(step)
+        placeholders.push(ph)
+    }
+    (model.Template { name: tname, steps: steps }, placeholders)
+}
+
+priv fn parse_invariant(item: toml.Value, idx: u64, existing_ids: Vec<str>) -> model.Invariant fails { model.Error } {
+    let ctx: str = "invariants[${idx}]"
+    let tbl: toml.Value = as_table(item, ctx)?
+    check_unknown_keys(tbl, ["id", "description", "sql", "expected", "kind"], ctx)?
+    let iid: str = str_field(tbl, "id", ctx)?
+    if iid.trim().is_empty() {
+        fail .Message { msg: "scenario: invariant id in $ctx must not be empty" }
+    }
+    if vec_has_str(existing_ids, iid) {
+        fail .Message { msg: "scenario: duplicate invariant id '$iid'" }
+    }
+    let ictx: str = "invariant '$iid'"
+    let desc: str = opt_str_field(tbl, "description", "", ictx)?
+    let sql: str = str_field(tbl, "sql", ictx)?
+    if sql.trim().is_empty() {
+        fail .Message { msg: "scenario: $ictx: sql must not be empty" }
+    }
+    let _ph: u64 = validate_sql(sql, ictx)?
+    if !sql_is_row_query(sql) {
+        fail .Message {
+            msg: "scenario: $ictx: sql must be a row-returning statement (SELECT, WITH, or VALUES)"
+        }
+    }
+
+    let is_empty: bool = false
+    let kind_got: Option<toml.Value> = tbl.get("kind")
+    if kind_got is .Some(x) {
+        let k: str = as_str(x, "'kind' in $ictx")?
+        if k == "empty" {
+            is_empty = true
+        } else if k == "scalar" {
+            is_empty = false
+        } else {
+            fail .Message {
+                msg: "scenario: $ictx: kind '$k' is invalid (expected \"scalar\" or \"empty\")"
+            }
+        }
+    }
+
+    let exp_got: Option<toml.Value> = tbl.get("expected")
+    let has_exp: bool = exp_got.is_some()
+    let kind_val: model.InvariantKind = .Empty
+    if is_empty {
+        if has_exp {
+            fail .Message {
+                msg: "scenario: $ictx: expected must not be provided when kind = \"empty\""
+            }
+        }
+        kind_val = .Empty
+    } else {
+        if !has_exp {
+            fail .Message {
+                msg: "scenario: $ictx: expected is required unless kind = \"empty\""
+            }
+        }
+        let .Some(ex) = exp_got else {
+            fail .Message { msg: "scenario: $ictx: expected is required" }
+        }
+        let pv: model.ParamValue = expected_value(ex, "'expected' in $ictx")?
+        kind_val = .Scalar { expected: pv }
+    }
+
+    model.Invariant { id: iid, sql: sql, kind: kind_val, description: desc }
+}
+
+priv fn parse_instance(
+    item: toml.Value,
+    idx: u64,
+    existing_names: Vec<str>,
+    templates: Vec<model.Template>,
+    template_placeholders: Vec<Vec<u64>>,
+) -> (model.Instance, u64) fails { model.Error } {
+    let ctx: str = "instances[${idx}]"
+    let tbl: toml.Value = as_table(item, ctx)?
+    check_unknown_keys(tbl, ["name", "template", "params"], ctx)?
+    let iname: str = str_field(tbl, "name", ctx)?
+    if iname.trim().is_empty() {
+        fail .Message { msg: "scenario: instance name in $ctx must not be empty" }
+    }
+    if vec_has_str(existing_names, iname) {
+        fail .Message { msg: "scenario: duplicate instance name '$iname'" }
+    }
+    let ictx: str = "instance '$iname'"
+    let tname: str = str_field(tbl, "template", ictx)?
+    if tname.trim().is_empty() {
+        fail .Message { msg: "scenario: $ictx: template must not be empty" }
+    }
+
+    let tidx: Option<u64> = .None
+    for i in 0..templates.len() {
+        if templates[i].name == tname {
+            tidx = .Some(i)
+        }
+    }
+    let .Some(ti) = tidx else {
+        fail .Message { msg: "scenario: $ictx references unknown template '$tname'" }
+    }
+
+    let params: Vec<model.ParamValue> = []
+    let params_got: Option<toml.Value> = tbl.get("params")
+    if params_got is .Some(raw) {
+        if raw is toml.Value.Array { items } {
+            for i in 0..items.len() {
+                let pctx: str = "$ictx param $i"
+                let pv: model.ParamValue = param_value(items[i], pctx)?
+                params.push(pv)
+            }
+        } else {
+            fail .Message {
+                msg: "scenario: $ictx: 'params' must be an array (found ${type_name(raw)})"
+            }
+        }
+    }
+
+    let phs: Vec<u64> = template_placeholders[ti].clone()
+    for si in 0..phs.len() {
+        let need: u64 = phs[si]
+        if need > params.len() {
+            let sid: str = templates[ti].steps[si].id.clone()
+            fail .Message {
+                msg: "scenario: $ictx uses template '$tname' step $si (id '$sid') containing $need placeholder(s) but supplies only ${params.len()} param(s)"
+            }
+        }
+    }
+
+    let step_count: u64 = templates[ti].steps.len()
+    (model.Instance { name: iname, template: tname, params: params }, step_count)
+}
+
+priv fn parse_root(root: toml.Value) -> model.Scenario fails { model.Error } {
+    if !(root is toml.Value.Table { .. }) {
+        fail .Message { msg: "scenario: document root must be a table" }
+    }
+    check_unknown_keys(
+        root,
+        ["version", "name", "description", "schema", "data", "templates", "instances", "invariants", "limits"],
+        "top level",
+    )?
+
+    let version_i: i64 = int_field(root, "version", "top level")?
+    if version_i != 1i64 {
+        fail .Message { msg: "scenario: unsupported version $version_i (must be 1)" }
+    }
+    let sname: str = str_field(root, "name", "top level")?
+    if sname.trim().is_empty() {
+        fail .Message { msg: "scenario: 'name' must not be empty" }
+    }
+    let description: str = opt_str_field(root, "description", "", "top level")?
+    let schema: str = str_field(root, "schema", "top level")?
+    let data: str = opt_str_field(root, "data", "", "top level")?
+
+    let limits_raw: Option<toml.Value> = root.get("limits")
+    let limits: model.Limits = parse_limits(limits_raw)?
+
+    let template_vals: Vec<toml.Value> = array_field(root, "templates", "top level")?
+    if template_vals.len() == 0u64 {
+        fail .Message { msg: "scenario: [[templates]] must contain at least 1 entry" }
+    }
+    let templates: Vec<model.Template> = []
+    let template_names: Vec<str> = []
+    let template_placeholders: Vec<Vec<u64>> = []
+    for i in 0..template_vals.len() {
+        let res: (model.Template, Vec<u64>) = parse_template(template_vals[i], i, template_names)?
+        let (tpl, phs) = res
+        template_names.push(tpl.name.clone())
+        templates.push(tpl)
+        template_placeholders.push(phs)
+    }
+
+    let invariant_vals: Vec<toml.Value> = array_field(root, "invariants", "top level")?
+    if invariant_vals.len() == 0u64 {
+        fail .Message { msg: "scenario: [[invariants]] must contain at least 1 entry" }
+    }
+    let invariants: Vec<model.Invariant> = []
+    let invariant_ids: Vec<str> = []
+    for i in 0..invariant_vals.len() {
+        let inv: model.Invariant = parse_invariant(invariant_vals[i], i, invariant_ids)?
+        invariant_ids.push(inv.id.clone())
+        invariants.push(inv)
+    }
+
+    let instance_vals: Vec<toml.Value> = array_field(root, "instances", "top level")?
+    if instance_vals.len() != 2u64 {
+        fail .Message {
+            msg: "scenario: [[instances]] must contain exactly 2 entries (found ${instance_vals.len()})"
+        }
+    }
+    let instances: Vec<model.Instance> = []
+    let instance_names: Vec<str> = []
+    let total_steps: u64 = 0u64
+    for i in 0..instance_vals.len() {
+        let res: (model.Instance, u64) = parse_instance(
+            instance_vals[i],
+            i,
+            instance_names,
+            templates,
+            template_placeholders,
+        )?
+        let (inst, step_count) = res
+        instance_names.push(inst.name.clone())
+        instances.push(inst)
+        total_steps += step_count
+    }
+
+    let max_depth: u64 = limits.max_depth
+    if total_steps > max_depth {
+        fail .Message {
+            msg: "scenario: total steps across both instances is $total_steps, exceeding limits.max_depth $max_depth; raise max_depth to at least $total_steps (maximum 24) or reduce template steps"
+        }
+    }
+
+    model.Scenario {
+        version: 1u64,
+        name: sname,
+        description: description,
+        schema_sql: schema,
+        data_sql: data,
+        templates: templates,
+        instances: instances,
+        invariants: invariants,
+        limits: limits,
+    }
 }

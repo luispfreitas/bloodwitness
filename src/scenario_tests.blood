@@ -1,0 +1,1117 @@
+namespace scenario
+
+// ---------------------------------------------------------------------------
+// Fixtures and assertion helpers
+// ---------------------------------------------------------------------------
+
+priv const BOOKING_TOML: str = r#"# bloodwitness scenario: double-booking (check-then-act race)
+version = 1
+name = "booking"
+description = "Double-booking: two check-then-act bookers both reserve room 1 on day 5."
+
+schema = """
+CREATE TABLE bookings (
+  id INTEGER PRIMARY KEY,
+  room INTEGER NOT NULL,
+  day INTEGER NOT NULL,
+  who TEXT NOT NULL
+);
+CREATE INDEX bookings_room_day ON bookings(room, day);
+"""
+
+data = """
+INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');
+"""
+
+[[templates]]
+name = "book"
+steps = [
+  { id = "check", sql = "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5", save = "existing" },
+  { id = "insert", sql = "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)", when = { var = "existing", op = "eq", value = 0 } },
+]
+
+[[instances]]
+name = "T1"
+template = "book"
+params = ["alice"]
+
+[[instances]]
+name = "T2"
+template = "book"
+params = ["bob"]
+
+[[invariants]]
+id = "no_double_booking"
+description = "A room can have at most one booking per day."
+sql = "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16
+"#
+
+priv const BOOKING_FIXED_TOML: str = r#"version = 1
+name = "booking_fixed"
+description = "Double-booking fixed: BEGIN IMMEDIATE serializes the check-then-act transaction."
+
+schema = """
+CREATE TABLE bookings (
+  id INTEGER PRIMARY KEY,
+  room INTEGER NOT NULL,
+  day INTEGER NOT NULL,
+  who TEXT NOT NULL
+);
+CREATE INDEX bookings_room_day ON bookings(room, day);
+"""
+
+data = """
+INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');
+"""
+
+[[templates]]
+name = "book"
+steps = [
+  { id = "begin", sql = "BEGIN IMMEDIATE" },
+  { id = "check", sql = "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5", save = "existing" },
+  { id = "insert", sql = "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)", when = { var = "existing", op = "eq", value = 0 } },
+  { id = "commit", sql = "COMMIT" },
+]
+
+[[instances]]
+name = "T1"
+template = "book"
+params = ["alice"]
+
+[[instances]]
+name = "T2"
+template = "book"
+params = ["bob"]
+
+[[invariants]]
+id = "no_double_booking"
+description = "A room can have at most one booking per day."
+sql = "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16
+"#
+
+priv fn txt_one_template() -> str {
+    r#"[[templates]]
+name = "tx"
+steps = [
+  { sql = "SELECT 0" },
+]
+
+"#
+}
+
+priv fn txt_two_instances() -> str {
+    r#"[[instances]]
+name = "A"
+template = "tx"
+
+[[instances]]
+name = "B"
+template = "tx"
+
+"#
+}
+
+priv fn txt_one_invariant() -> str {
+    r#"[[invariants]]
+id = "i"
+sql = "SELECT 0"
+expected = 0
+"#
+}
+
+/// Minimal valid scenario built from three raw TOML fragments.
+priv fn fixture(templates_part: str, instances_part: str, invariants_part: str) -> str {
+    let s: str = r#"version = 1
+name = "fx"
+schema = ""
+"#
+    s.push(templates_part)
+    s.push(instances_part)
+    s.push(invariants_part)
+    s
+}
+
+/// Minimal valid scenario whose single template uses the given steps-array body.
+priv fn step_fixture(steps_body: str) -> str {
+    let s: str = r#"version = 1
+name = "fx"
+schema = ""
+[[templates]]
+name = "tx"
+steps = [
+"#
+    s.push(steps_body)
+    s.push(r#"
+]
+"#)
+    s.push(txt_two_instances())
+    s.push(txt_one_invariant())
+    s
+}
+
+/// Minimal valid scenario with one SELECT step and the given invariant body.
+priv fn invariant_fixture(inv_body: str) -> str {
+    let s: str = r#"version = 1
+name = "fx"
+schema = ""
+"#
+    s.push(txt_one_template())
+    s.push(txt_two_instances())
+    s.push(r#"[[invariants]]
+"#)
+    s.push(inv_body)
+    s
+}
+
+priv fn minimal_valid() -> str {
+    fixture(txt_one_template(), txt_two_instances(), txt_one_invariant())
+}
+
+priv fn limits_fixture(limits_body: str) -> str {
+    let s: str = minimal_valid()
+    s.push("[limits]\n")
+    s.push(limits_body)
+    s
+}
+
+priv fn select_steps(count: u64) -> str {
+    let out: str = ""
+    for i in 0..count {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(r#"{ sql = "SELECT 1" }"#)
+    }
+    out
+}
+
+priv fn err_text(e: model.Error) -> str {
+    match e {
+        model.Error.Message { msg } => msg.clone(),
+    }
+}
+
+priv fn expect_err(src: str) -> str {
+    try {
+        let _ = parse(src)?
+        "NO_ERROR"
+    } catch {
+        e => err_text(e),
+    }
+}
+
+priv fn rejects(src: str, needle: str) -> bool {
+    let m: str = expect_err(src)
+    m != "NO_ERROR" && m.contains(needle)
+}
+
+priv fn accepts(src: str) -> bool {
+    try {
+        let _ = parse(src)?
+        true
+    } catch {
+        model.Error.Message { .. } => false,
+    }
+}
+
+priv fn param_is_str(p: model.ParamValue, want: str) -> bool {
+    match p {
+        model.ParamValue.Str { v } => v == want,
+        _ => false,
+    }
+}
+
+priv fn param_is_int(p: model.ParamValue, want: i64) -> bool {
+    match p {
+        model.ParamValue.Int { v } => v == want,
+        _ => false,
+    }
+}
+
+priv fn kind_is_scalar_int(k: model.InvariantKind, want: i64) -> bool {
+    match k {
+        model.InvariantKind.Scalar { expected } => param_is_int(expected, want),
+        _ => false,
+    }
+}
+
+priv fn kind_is_scalar_str(k: model.InvariantKind, want: str) -> bool {
+    match k {
+        model.InvariantKind.Scalar { expected } => param_is_str(expected, want),
+        _ => false,
+    }
+}
+
+priv fn kind_is_empty(k: model.InvariantKind) -> bool {
+    match k {
+        model.InvariantKind.Empty => true,
+        _ => false,
+    }
+}
+
+priv fn step_save_is(step: model.Step, want: str) -> bool {
+    if step.save is .Some(sv) {
+        sv == want
+    } else {
+        false
+    }
+}
+
+priv fn step_has_no_save(step: model.Step) -> bool {
+    match step.save {
+        Option.None => true,
+        _ => false,
+    }
+}
+
+priv fn step_has_no_when(step: model.Step) -> bool {
+    match step.when {
+        Option.None => true,
+        _ => false,
+    }
+}
+
+priv fn step_when_is(step: model.Step, var: str, op: str, value: i64) -> bool {
+    if step.when is .Some(w) {
+        w.var == var && w.op == op && w.value == value
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical scenarios
+// ---------------------------------------------------------------------------
+
+test "canonical booking scenario parses and validates" {
+    let s: model.Scenario = parse(BOOKING_TOML)?
+    assert s.version == 1u64
+    assert s.name == "booking"
+    assert s.description.starts_with("Double-booking:")
+    assert s.schema_sql.contains("CREATE TABLE bookings")
+    assert s.data_sql.contains("INSERT INTO bookings")
+    assert s.templates.len() == 1u64
+    assert s.templates[0].name == "book"
+    assert s.templates[0].steps.len() == 2u64
+
+    let s0 = s.templates[0].steps[0]
+    assert s0.id == "check"
+    assert s0.sql.contains("SELECT count(*)")
+    assert step_save_is(s0, "existing")
+    assert step_has_no_when(s0)
+
+    let s1 = s.templates[0].steps[1]
+    assert s1.id == "insert"
+    assert s1.sql.contains("INSERT INTO bookings")
+    assert step_has_no_save(s1)
+    assert step_when_is(s1, "existing", "eq", 0i64)
+
+    assert s.instances.len() == 2u64
+    assert s.instances[0].name == "T1"
+    assert s.instances[1].name == "T2"
+    assert s.instances[0].template == "book"
+    assert s.instances[1].template == "book"
+    assert s.instances[0].params.len() == 1u64
+    assert s.instances[1].params.len() == 1u64
+    assert param_is_str(s.instances[0].params[0], "alice")
+    assert param_is_str(s.instances[1].params[0], "bob")
+
+    assert s.invariants.len() == 1u64
+    assert s.invariants[0].id == "no_double_booking"
+    assert s.invariants[0].description.contains("at most one booking")
+    assert s.invariants[0].sql.contains("GROUP BY")
+    assert kind_is_scalar_int(s.invariants[0].kind, 0i64)
+
+    assert s.limits.max_schedules == 1000u64
+    assert s.limits.max_depth == 16u64
+}
+
+test "canonical booking_fixed scenario parses four steps" {
+    let s: model.Scenario = parse(BOOKING_FIXED_TOML)?
+    assert s.name == "booking_fixed"
+    assert s.templates.len() == 1u64
+    assert s.templates[0].name == "book"
+    let steps = s.templates[0].steps
+    assert steps.len() == 4u64
+    assert steps[0].id == "begin"
+    assert steps[0].sql == "BEGIN IMMEDIATE"
+    assert steps[1].id == "check"
+    assert step_save_is(steps[1], "existing")
+    assert steps[2].id == "insert"
+    assert step_when_is(steps[2], "existing", "eq", 0i64)
+    assert steps[3].id == "commit"
+    assert steps[3].sql == "COMMIT"
+    assert step_has_no_save(steps[0])
+    assert step_has_no_when(steps[0])
+    assert step_has_no_save(steps[3])
+    assert s.instances.len() == 2u64
+    assert s.instances[0].name == "T1"
+    assert s.instances[1].name == "T2"
+    assert s.invariants.len() == 1u64
+    assert s.limits.max_schedules == 1000u64
+    assert s.limits.max_depth == 16u64
+}
+
+// ---------------------------------------------------------------------------
+// Defaults, invariants, guards, params
+// ---------------------------------------------------------------------------
+
+test "defaults apply for description, data, step ids, guard op, limits and kind" {
+    let src: str = r#"version = 1
+name = "defaults"
+schema = "CREATE TABLE t(x)"
+[[templates]]
+name = "noop"
+steps = [
+  { sql = "SELECT 1" },
+  { sql = "SELECT 2", when = { var = "v", value = 5 } },
+]
+[[instances]]
+name = "A"
+template = "noop"
+[[instances]]
+name = "B"
+template = "noop"
+[[invariants]]
+id = "empty_t"
+sql = "SELECT * FROM t"
+kind = "empty"
+[[invariants]]
+id = "str_scalar"
+description = "value must be ok"
+kind = "scalar"
+sql = "SELECT 'ok'"
+expected = "ok"
+[[invariants]]
+id = "int_scalar"
+sql = "SELECT 7"
+expected = 7
+"#
+    let s: model.Scenario = parse(src)?
+    assert s.name == "defaults"
+    assert s.description == ""
+    assert s.data_sql == ""
+    assert s.schema_sql == "CREATE TABLE t(x)"
+    assert s.limits.max_schedules == 1000u64
+    assert s.limits.max_depth == 16u64
+
+    let steps = s.templates[0].steps
+    assert steps.len() == 2u64
+    assert steps[0].id == "s0"
+    assert step_has_no_when(steps[0])
+    assert step_has_no_save(steps[0])
+    assert steps[1].id == "s1"
+    assert step_when_is(steps[1], "v", "eq", 5i64)
+    assert step_has_no_save(steps[1])
+
+    assert s.instances[0].params.len() == 0u64
+    assert s.instances[1].params.len() == 0u64
+
+    let invs = s.invariants
+    assert invs.len() == 3u64
+    assert invs[0].id == "empty_t"
+    assert invs[0].description == ""
+    assert kind_is_empty(invs[0].kind)
+    assert invs[1].id == "str_scalar"
+    assert invs[1].description == "value must be ok"
+    assert kind_is_scalar_str(invs[1].kind, "ok")
+    assert invs[2].id == "int_scalar"
+    assert invs[2].description == ""
+    assert kind_is_scalar_int(invs[2].kind, 7i64)
+}
+
+test "guard ops eq ne lt le gt ge parse with signed values" {
+    let src: str = step_fixture(r#"{ sql = "SELECT 1", when = { var = "v0", op = "eq", value = -1 } },
+  { sql = "SELECT 1", when = { var = "v1", op = "ne", value = 0 } },
+  { sql = "SELECT 1", when = { var = "v2", op = "lt", value = 1 } },
+  { sql = "SELECT 1", when = { var = "v3", op = "le", value = 2 } },
+  { sql = "SELECT 1", when = { var = "v4", op = "gt", value = 3 } },
+  { sql = "SELECT 1", when = { var = "v5", op = "ge", value = 4 } }"#)
+    let s: model.Scenario = parse(src)?
+    let steps = s.templates[0].steps
+    assert steps.len() == 6u64
+    assert step_when_is(steps[0], "v0", "eq", -1i64)
+    assert step_when_is(steps[1], "v1", "ne", 0i64)
+    assert step_when_is(steps[2], "v2", "lt", 1i64)
+    assert step_when_is(steps[3], "v3", "le", 2i64)
+    assert step_when_is(steps[4], "v4", "gt", 3i64)
+    assert step_when_is(steps[5], "v5", "ge", 4i64)
+}
+
+test "params accept ints, strings, extra values, and ignore quoted or commented question marks" {
+    let f: str = fixture(r#"[[templates]]
+name = "tx"
+steps = [
+  { sql = "SELECT ?" },
+  { sql = "SELECT '?' || ?" },
+  { sql = 'SELECT "?" || ? /* ? */ -- trailing ?' },
+]
+"#, r#"[[instances]]
+name = "A"
+template = "tx"
+params = [42, "extra"]
+[[instances]]
+name = "B"
+template = "tx"
+params = ["only"]
+"#, txt_one_invariant())
+    let s: model.Scenario = parse(f)?
+    assert s.templates[0].steps.len() == 3u64
+    assert s.instances[0].params.len() == 2u64
+    assert s.instances[1].params.len() == 1u64
+    assert param_is_int(s.instances[0].params[0], 42i64)
+    assert param_is_str(s.instances[0].params[1], "extra")
+    assert param_is_str(s.instances[1].params[0], "only")
+}
+
+test "instance params parse ints and strings and permit extras when no placeholders exist" {
+    let f: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "tx"
+params = [42, "hello", -7]
+[[instances]]
+name = "B"
+template = "tx"
+params = ["b"]
+"#, txt_one_invariant())
+    let s: model.Scenario = parse(f)?
+    let p = s.instances[0].params
+    assert p.len() == 3u64
+    assert param_is_int(p[0], 42i64)
+    assert param_is_str(p[1], "hello")
+    assert param_is_int(p[2], -7i64)
+    assert param_is_str(s.instances[1].params[0], "b")
+}
+
+test "placeholder count requires enough instance params but allows extras" {
+    let tpl: str = r#"[[templates]]
+name = "tx"
+steps = [
+  { sql = "SELECT ?" },
+  { sql = "SELECT ?, ?" },
+]
+"#
+    let ok_f: str = fixture(tpl, r#"[[instances]]
+name = "A"
+template = "tx"
+params = [1, "two"]
+[[instances]]
+name = "B"
+template = "tx"
+params = ["x", 2, 3]
+"#, txt_one_invariant())
+    assert accepts(ok_f)
+    let s: model.Scenario = parse(ok_f)?
+    assert s.instances[0].params.len() == 2u64
+    assert s.instances[1].params.len() == 3u64
+
+    let too_few: str = fixture(tpl, r#"[[instances]]
+name = "A"
+template = "tx"
+params = [1]
+[[instances]]
+name = "B"
+template = "tx"
+params = ["x", 2]
+"#, txt_one_invariant())
+    assert rejects(too_few, "placeholder")
+    assert rejects(too_few, "supplies only 1 param")
+    assert rejects(too_few, "instance 'A'")
+
+    let missing: str = fixture(tpl, r#"[[instances]]
+name = "A"
+template = "tx"
+[[instances]]
+name = "B"
+template = "tx"
+params = ["x", 2]
+"#, txt_one_invariant())
+    assert rejects(missing, "placeholder")
+    assert rejects(missing, "supplies only 0 param")
+}
+
+// ---------------------------------------------------------------------------
+// SQL and save validation
+// ---------------------------------------------------------------------------
+
+test "single statement and trailing semicolon are accepted" {
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1" }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1;" }"#))
+    assert accepts(step_fixture(r#"{ sql = "  SELECT 1 ;  " }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1; -- trailing comment" }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1; /* trailing */" }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT ';'" }"#))
+    assert accepts(step_fixture(r#"{ sql = 'SELECT ";"' }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT 'it''s; fine'" }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1 /* ; */" }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1 -- ;" }"#))
+    assert accepts(step_fixture(r#"{ sql = "PRAGMA table_info(t)" }"#))
+    assert accepts(step_fixture(r#"{ sql = "-- comment\nSELECT 1" }"#))
+}
+
+test "save only allowed on row-returning steps" {
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1", save = "x" }"#))
+    assert accepts(step_fixture(r#"{ sql = "select 1", save = "x" }"#))
+    assert accepts(step_fixture(r#"{ sql = "  /* c */ SELECT 1;", save = "x" }"#))
+    assert accepts(step_fixture(r#"{ sql = "WITH c AS (SELECT 1) SELECT * FROM c", save = "x" }"#))
+    assert accepts(step_fixture(r#"{ sql = "VALUES (1)", save = "x" }"#))
+
+    assert rejects(step_fixture(r#"{ sql = "INSERT INTO t VALUES (1)", save = "x" }"#), "save is only valid on row-returning")
+    assert rejects(step_fixture(r#"{ sql = "INSERT INTO t VALUES (1) RETURNING id", save = "x" }"#), "save is only valid on row-returning")
+    assert rejects(step_fixture(r#"{ sql = "UPDATE t SET x = 1", save = "x" }"#), "save is only valid on row-returning")
+    assert rejects(step_fixture(r#"{ sql = "DELETE FROM t", save = "x" }"#), "save is only valid on row-returning")
+    assert rejects(step_fixture(r#"{ sql = "BEGIN IMMEDIATE", save = "x" }"#), "save is only valid on row-returning")
+    assert rejects(step_fixture(r#"{ sql = "COMMIT", save = "x" }"#), "save is only valid on row-returning")
+    assert rejects(step_fixture(r#"{ sql = "CREATE TABLE t(x)", save = "x" }"#), "save is only valid on row-returning")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", save = "" }"#), "save must not be empty")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", save = "   " }"#), "save must not be empty")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", save = 1 }"#), "must be a string")
+}
+
+test "internal semicolons and empty SQL are rejected with step context" {
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1; SELECT 2" }"#), "internal ';'")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1;\nSELECT 2" }"#), "internal ';'")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1;;" }"#), "internal ';'")
+    assert rejects(step_fixture(r#"{ sql = "; SELECT 1" }"#), "internal ';'")
+    assert rejects(step_fixture(r#"{ id = "two", sql = "SELECT 1; DROP TABLE t" }"#), "internal ';'")
+    assert rejects(step_fixture(r#"{ id = "two", sql = "SELECT 1; DROP TABLE t" }"#), "template 'tx' step 0 (id 'two')")
+
+    assert rejects(step_fixture(r#"{ sql = "" }"#), "sql must not be empty")
+    assert rejects(step_fixture(r#"{ sql = "   \n\t" }"#), "sql must not be empty")
+    assert rejects(step_fixture(r#"{ sql = "-- only a comment" }"#), "SQL must not be empty")
+    assert rejects(step_fixture(r#"{ sql = "/* only a comment */" }"#), "SQL must not be empty")
+    assert rejects(step_fixture(r#"{ id = "no_sql" }"#), "missing required key 'sql'")
+    assert rejects(step_fixture(r#"{ sql = 12 }"#), "must be a string")
+}
+
+// ---------------------------------------------------------------------------
+// Structural validation
+// ---------------------------------------------------------------------------
+
+test "version must be present, integer, and exactly 1" {
+    let m: str = minimal_valid()
+    assert rejects(m.replace("version = 1", "version = 2"), "unsupported version 2")
+    assert rejects(m.replace("version = 1", "version = 0"), "unsupported version 0")
+    assert rejects(m.replace("version = 1", "version = -1"), "unsupported version -1")
+    assert rejects(m.replace("version = 1", "version = 1.0"), "must be an integer")
+    assert rejects(m.replace("version = 1", "version = \"1\""), "must be an integer")
+    assert rejects(m.replace("version = 1\n", ""), "missing required key 'version'")
+    assert rejects(m.replace("version = 1", "version = true"), "must be an integer")
+}
+
+test "top-level required keys, types, and unknown keys" {
+    let m: str = minimal_valid()
+    assert rejects(m.replace("name = \"fx\"", "name = \"\""), "must not be empty")
+    assert rejects(m.replace("name = \"fx\"", "name = \"   \""), "must not be empty")
+    assert rejects(m.replace("name = \"fx\"", "name = 1"), "'name' in top level must be a string")
+    assert rejects(m.replace("name = \"fx\"\n", ""), "missing required key 'name'")
+    assert rejects(m.replace("schema = \"\"", "schema = 1"), "'schema' in top level must be a string")
+    assert rejects(m.replace("schema = \"\"\n", ""), "missing required key 'schema'")
+    assert rejects(m.replace("name = \"fx\"", "name = \"fx\"\ndescription = 3"), "description")
+    assert rejects(m.replace("name = \"fx\"", "name = \"fx\"\ndata = true"), "data")
+    assert rejects(m.replace("name = \"fx\"", "name = \"fx\"\ntypo = 1"), "unknown key 'typo' in top level")
+    assert rejects(m.replace("name = \"fx\"", "name = \"fx\"\nlimits = 1"), "limits must be a table")
+    assert rejects("version = 1\nname = \"x\"\nschema = \"\"\n[[templates]]\nname = \"tx\"\nsteps = []\n", "at least 1 step")
+    assert rejects(fixture("", txt_two_instances(), txt_one_invariant()), "missing required key 'templates'")
+    assert rejects(fixture("templates = []\n", txt_two_instances(), txt_one_invariant()), "at least 1 entry")
+    assert rejects(fixture("[templates]\nsub = { name = \"tx\", steps = [] }\n", txt_two_instances(), txt_one_invariant()), "'templates' in top level must be an array")
+    assert rejects(fixture(txt_one_template(), "[instances]\nA = { name = \"A\", template = \"tx\" }\n", txt_one_invariant()), "'instances' in top level must be an array")
+    assert rejects(fixture(txt_one_template(), txt_two_instances(), "[invariants]\ni = { id = \"i\", sql = \"SELECT 0\", expected = 0 }\n"), "'invariants' in top level must be an array")
+    assert rejects("version = [\n", "TOML parse error")
+}
+
+test "template validation and unknown keys" {
+    assert accepts(minimal_valid())
+    assert rejects(fixture(r#"[[templates]]
+steps = [{ sql = "SELECT 1" }]
+"#, txt_two_instances(), txt_one_invariant()), "missing required key 'name'")
+    assert rejects(fixture(r#"[[templates]]
+name = ""
+steps = [{ sql = "SELECT 1" }]
+"#, txt_two_instances(), txt_one_invariant()), "template name")
+    assert rejects(fixture(r#"[[templates]]
+name = "  "
+steps = [{ sql = "SELECT 1" }]
+"#, txt_two_instances(), txt_one_invariant()), "must not be empty")
+    assert rejects(fixture(r#"[[templates]]
+name = "tx"
+"#, txt_two_instances(), txt_one_invariant()), "missing required key 'steps'")
+    assert rejects(fixture(r#"[[templates]]
+name = "tx"
+steps = []
+"#, txt_two_instances(), txt_one_invariant()), "at least 1 step")
+    assert rejects(fixture(r#"[[templates]]
+name = "tx"
+steps = "SELECT 1"
+"#, txt_two_instances(), txt_one_invariant()), "must be an array")
+    assert rejects(fixture(r#"[[templates]]
+name = "tx"
+steps = ["SELECT 1"]
+"#, txt_two_instances(), txt_one_invariant()), "must be a table")
+    assert rejects(fixture(r#"[[templates]]
+name = "tx"
+steps = [
+  { sql = "SELECT 1" },
+]
+bogus = true
+"#, txt_two_instances(), txt_one_invariant()), "unknown key 'bogus'")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", guards = [] }"#), "unknown key 'guards'")
+    let dup: str = fixture(r#"[[templates]]
+name = "tx"
+steps = [{ sql = "SELECT 1" }]
+[[templates]]
+name = "tx"
+steps = [{ sql = "SELECT 1" }]
+"#, txt_two_instances(), txt_one_invariant())
+    assert rejects(dup, "duplicate template name 'tx'")
+}
+
+test "step ids and unknown step keys" {
+    assert accepts(step_fixture(r#"{ id = "custom", sql = "SELECT 1" }"#))
+    let s: model.Scenario = parse(step_fixture(r#"{ id = "custom", sql = "SELECT 1" }"#))?
+    assert s.templates[0].steps[0].id == "custom"
+    assert rejects(step_fixture(r#"{ id = 5, sql = "SELECT 1" }"#), "'id' in template 'tx' step 0 must be a string")
+    assert rejects(step_fixture(r#"{ id = "", sql = "SELECT 1" }"#), "step id must not be empty")
+    assert rejects(step_fixture(r#"{ id = "  ", sql = "SELECT 1" }"#), "step id must not be empty")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", watch = 1 }"#), "unknown key 'watch'")
+}
+
+test "guard validation errors" {
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "between", value = 0 } }"#), "op 'between' is invalid")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "", op = "eq", value = 0 } }"#), "var must not be empty")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = 1, op = "eq", value = 0 } }"#), "must be a string")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { op = "eq", value = 0 } }"#), "missing required key 'var'")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq" } }"#), "missing required key 'value'")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq", value = 1.5 } }"#), "must be an integer")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq", value = "x" } }"#), "must be an integer")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = 1, value = 0 } }"#), "must be a string")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq", value = 0, extra = 1 } }"#), "unknown key 'extra'")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = "v" }"#), "must be a table")
+}
+
+// ---------------------------------------------------------------------------
+// Invariant validation
+// ---------------------------------------------------------------------------
+
+test "invariants accept scalar int/str/negative and empty kinds" {
+    assert accepts(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+expected = 0
+"#))
+    assert accepts(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+expected = -5
+"#))
+    assert accepts(invariant_fixture(r#"id = "i"
+sql = "SELECT 'yes'"
+expected = "yes"
+"#))
+    assert accepts(invariant_fixture(r#"id = "i"
+sql = "SELECT * FROM t"
+kind = "empty"
+"#))
+    assert accepts(invariant_fixture(r#"id = "i"
+sql = "VALUES (1)"
+kind = "empty"
+"#))
+    assert accepts(invariant_fixture(r#"id = "i"
+sql = "  -- comment\nSELECT 0;"
+expected = 0
+"#))
+    let s: model.Scenario = parse(invariant_fixture(r#"id = "i"
+description = "desc here"
+kind = "scalar"
+sql = "SELECT 1"
+expected = 1
+"#))?
+    assert s.invariants[0].description == "desc here"
+    assert kind_is_scalar_int(s.invariants[0].kind, 1i64)
+}
+
+test "invariant validation errors for ids, sql, kinds, and expected types" {
+    assert rejects(invariant_fixture(r#"id = ""
+sql = "SELECT 0"
+expected = 0
+"#), "invariant id")
+    assert rejects(invariant_fixture(r#"id = "   "
+sql = "SELECT 0"
+expected = 0
+"#), "must not be empty")
+    assert rejects(invariant_fixture(r#"sql = "SELECT 0"
+expected = 0
+"#), "missing required key 'id'")
+    let dup: str = fixture(txt_one_template(), txt_two_instances(), r#"[[invariants]]
+id = "i"
+sql = "SELECT 0"
+expected = 0
+[[invariants]]
+id = "i"
+sql = "SELECT 1"
+expected = 1
+"#)
+    assert rejects(dup, "duplicate invariant id 'i'")
+
+    assert rejects(invariant_fixture(r#"id = "i"
+expected = 0
+"#), "missing required key 'sql'")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = 12
+expected = 0
+"#), "must be a string")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = ""
+expected = 0
+"#), "sql must not be empty")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "   "
+expected = 0
+"#), "sql must not be empty")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "-- only comment"
+expected = 0
+"#), "SQL must not be empty")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "INSERT INTO t VALUES (1)"
+expected = 0
+"#), "row-returning")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 1; SELECT 2"
+expected = 0
+"#), "internal ';'")
+
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+"#), "expected is required")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+kind = "scalar"
+"#), "expected is required")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+kind = "empty"
+expected = 0
+"#), "expected must not be provided when kind")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+kind = "rows"
+expected = 0
+"#), "kind 'rows' is invalid")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+kind = 1
+expected = 0
+"#), "must be a string")
+
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 1.5"
+expected = 1.5
+"#), "not a float")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 1"
+expected = true
+"#), "not a boolean")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 1"
+expected = [1]
+"#), "must be an integer or string")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 1"
+expected = { a = 1 }
+"#), "must be an integer or string")
+    assert rejects(invariant_fixture(r#"id = "i"
+description = 5
+sql = "SELECT 0"
+expected = 0
+"#), "description")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT 0"
+expected = 0
+weight = 2
+"#), "unknown key 'weight'")
+}
+
+// ---------------------------------------------------------------------------
+// Instances and limits
+// ---------------------------------------------------------------------------
+
+test "instances require exactly two entries with unique names and valid templates" {
+    let one: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(one, "must contain exactly 2 entries (found 1)")
+
+    // Put an empty instances array at the top level before any table header.
+    let zero_src: str = r#"version = 1
+name = "fx"
+schema = ""
+instances = []
+[[templates]]
+name = "tx"
+steps = [{ sql = "SELECT 0" }]
+[[invariants]]
+id = "i"
+sql = "SELECT 0"
+expected = 0
+"#
+    assert rejects(zero_src, "must contain exactly 2 entries (found 0)")
+
+    let three: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "tx"
+[[instances]]
+name = "B"
+template = "tx"
+[[instances]]
+name = "C"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(three, "must contain exactly 2 entries (found 3)")
+
+    let dup: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "tx"
+[[instances]]
+name = "A"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(dup, "duplicate instance name 'A'")
+
+    let bad_name: str = fixture(txt_one_template(), r#"[[instances]]
+name = ""
+template = "tx"
+[[instances]]
+name = "B"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(bad_name, "instance name")
+    assert rejects(bad_name, "must not be empty")
+
+    let no_name: str = fixture(txt_one_template(), r#"[[instances]]
+template = "tx"
+[[instances]]
+name = "B"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(no_name, "missing required key 'name'")
+
+    let no_template: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+[[instances]]
+name = "B"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(no_template, "missing required key 'template'")
+
+    let empty_template: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = ""
+[[instances]]
+name = "B"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(empty_template, "template must not be empty")
+
+    let unknown_template: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "nope"
+[[instances]]
+name = "B"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(unknown_template, "references unknown template 'nope'")
+    assert rejects(unknown_template, "instance 'A'")
+
+    let unknown_key: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "tx"
+weight = 3
+[[instances]]
+name = "B"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(unknown_key, "unknown key 'weight' in instances[0]")
+
+    let bad_params: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "tx"
+params = "alice"
+[[instances]]
+name = "B"
+template = "tx"
+"#, txt_one_invariant())
+    assert rejects(bad_params, "'params' must be an array")
+
+    for (bad_val, needle) in [
+        ("1.5", "found float"),
+        ("true", "found boolean"),
+        ("[1]", "found array"),
+        ("{ a = 1 }", "found table"),
+    ] {
+        let src: str = fixture(txt_one_template(), r#"[[instances]]
+name = "A"
+template = "tx"
+params = [PARAM]
+[[instances]]
+name = "B"
+template = "tx"
+"#.replace("PARAM", bad_val), txt_one_invariant())
+        assert rejects(src, "must be an integer, string, or null")
+        assert rejects(src, needle)
+    }
+}
+
+test "limits defaults, overrides, caps, and depth bounds" {
+    let defaults: model.Scenario = parse(limits_fixture(""))?
+    assert defaults.limits.max_schedules == 1000u64
+    assert defaults.limits.max_depth == 16u64
+
+    let custom_src: str = limits_fixture("max_schedules = 5\nmax_depth = 4\n")
+    let custom: model.Scenario = parse(custom_src)?
+    assert custom.limits.max_schedules == 5u64
+    assert custom.limits.max_depth == 4u64
+
+    let capped: model.Scenario = parse(limits_fixture("max_schedules = 200000\n"))?
+    assert capped.limits.max_schedules == 100000u64
+    let exact_cap: model.Scenario = parse(limits_fixture("max_schedules = 100000\n"))?
+    assert exact_cap.limits.max_schedules == 100000u64
+    let min_one: model.Scenario = parse(limits_fixture("max_schedules = 1\n"))?
+    assert min_one.limits.max_schedules == 1u64
+
+    assert accepts(limits_fixture("max_depth = 2\n"))
+    assert rejects(limits_fixture("max_schedules = 0\n"), "max_schedules must be greater than 0")
+    assert rejects(limits_fixture("max_schedules = -3\n"), "max_schedules must be greater than 0")
+    assert rejects(limits_fixture("max_schedules = 1.5\n"), "must be an integer")
+    assert rejects(limits_fixture("max_schedules = \"10\"\n"), "must be an integer")
+    assert rejects(limits_fixture("max_depth = 1\n"), "max_depth must be between 2 and 24")
+    assert rejects(limits_fixture("max_depth = 25\n"), "max_depth must be between 2 and 24")
+    assert rejects(limits_fixture("max_depth = 0\n"), "max_depth must be between 2 and 24")
+    assert rejects(limits_fixture("max_depth = -1\n"), "max_depth must be between 2 and 24")
+    assert rejects(limits_fixture("max_depth = 2.0\n"), "must be an integer")
+    assert rejects(limits_fixture("max_depth = \"16\"\n"), "must be an integer")
+    assert rejects(limits_fixture("max_step = 4\n"), "unknown key 'max_step' in limits")
+}
+
+test "total steps across instances must fit max_depth" {
+    let two_step_tpl: str = r#"[[templates]]
+name = "tx"
+steps = [
+  { sql = "SELECT 1" },
+  { sql = "SELECT 2" },
+]
+"#
+    let base: str = fixture(two_step_tpl, txt_two_instances(), txt_one_invariant())
+    let ok4: str = base.clone()
+    ok4.push("[limits]\nmax_depth = 4\n")
+    assert accepts(ok4)
+    let s: model.Scenario = parse(ok4)?
+    assert s.limits.max_depth == 4u64
+
+    let bad3: str = base.clone()
+    bad3.push("[limits]\nmax_depth = 3\n")
+    assert rejects(bad3, "total steps across both instances is 4")
+    assert rejects(bad3, "max_depth 3")
+    assert rejects(bad3, "raise max_depth")
+}
+
+test "templates allow up to 16 steps and reject 17" {
+    let big16: str = r#"[[templates]]
+name = "big"
+steps = [
+"#
+    big16.push(select_steps(16u64))
+    big16.push("]\n")
+    big16.push(r#"[[templates]]
+name = "tx"
+steps = [{ sql = "SELECT 1" }]
+"#)
+    let inst: str = r#"[[instances]]
+name = "A"
+template = "big"
+[[instances]]
+name = "B"
+template = "tx"
+"#
+    let ok16: str = fixture(big16, inst, txt_one_invariant())
+    ok16.push("[limits]\nmax_depth = 24\n")
+    assert accepts(ok16)
+    let s: model.Scenario = parse(ok16)?
+    assert s.templates[0].steps.len() == 16u64
+    assert s.templates[1].steps.len() == 1u64
+
+    let big17: str = r#"[[templates]]
+name = "big"
+steps = [
+"#
+    big17.push(select_steps(17u64))
+    big17.push("]\n")
+    big17.push(r#"[[templates]]
+name = "tx"
+steps = [{ sql = "SELECT 1" }]
+"#)
+    let bad17: str = fixture(big17, inst, txt_one_invariant())
+    bad17.push("[limits]\nmax_depth = 24\n")
+    assert rejects(bad17, "17 steps")
+    assert rejects(bad17, "at most 16 steps per template")
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem loading
+// ---------------------------------------------------------------------------
+
+test "load reads scenarios from Fs and converts IO, syntax, and UTF-8 errors" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/scenario.toml", BOOKING_TOML)?
+        let s: model.Scenario = load("/scenario.toml")?
+        assert s.name == "booking"
+        assert s.templates[0].name == "book"
+
+        std.sys.write_text("/bad.toml", "version = [\n")?
+        let bad: str = try {
+            let _ = load("/bad.toml")?
+            "NO_ERROR"
+        } catch {
+            e => err_text(e),
+        }
+        assert bad != "NO_ERROR" && bad.contains("TOML parse error")
+
+        let missing: str = try {
+            let _ = load("/does-not-exist.toml")?
+            "NO_ERROR"
+        } catch {
+            e => err_text(e),
+        }
+        assert missing != "NO_ERROR" && missing.contains("cannot read scenario file")
+
+        let raw: Vec<u8> = [0xffu8, 0xfeu8]
+        std.sys.Fs.write("/badutf8.toml", raw)?
+        let utf: str = try {
+            let _ = load("/badutf8.toml")?
+            "NO_ERROR"
+        } catch {
+            e => err_text(e),
+        }
+        assert utf != "NO_ERROR" && utf.contains("not valid UTF-8")
+    }
+}
+
+test "load parses the bundled example scenarios" {
+    provide { std.sys.SystemFs } {
+        let b: model.Scenario = load("examples/booking.toml")?
+        assert b.name == "booking"
+        assert b.templates[0].name == "book"
+        let f: model.Scenario = load("examples/booking_fixed.toml")?
+        assert f.name == "booking_fixed"
+        assert f.templates[0].steps.len() == 4u64
+    }
+}
