@@ -9,31 +9,438 @@ pub struct StockResult {
     pub detail: str,
 }
 
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Escape arbitrary text for the body of a Python double-quoted string literal (and docstring).
+/// Backslashes, quotes, newlines and control bytes are escaped; valid UTF-8 bytes pass through.
+priv fn py_escape_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 || c == 127u8 {
+            out.push_str("\\x")
+            out.push_byte(hex_digit((c >> 4u8) & 15u8))
+            out.push_byte(hex_digit(c & 15u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn py_string(s: str) -> str {
+    let out: str = "\""
+    out.push(py_escape_text(s))
+    out.push("\"")
+    out
+}
+
+priv fn emit_param(mut out: str, value: model.ParamValue) {
+    match value {
+        model.ParamValue.Int { v } => out.push_i64(v),
+        model.ParamValue.Str { v } => out.push(py_string(v)),
+        model.ParamValue.Null => out.push("None"),
+    }
+}
+
+/// Count positional `?` placeholders outside SQL single/double-quoted literals.
+priv fn count_placeholders(sql: str) -> u64 {
+    let b: [u8] = sql
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    let quote: u8 = 0u8
+    while i < n {
+        let c: u8 = b[i]
+        if quote == 0u8 {
+            if c == 39u8 || c == 34u8 {
+                quote = c
+                i += 1u64
+            } else {
+                if c == 63u8 { count += 1u64 }
+                i += 1u64
+            }
+        } else if c == quote {
+            if i + 1u64 < n && b[i + 1u64] == quote {
+                i += 2u64
+            } else {
+                quote = 0u8
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn template_index(s: model.Scenario, name: str) -> u64 {
+    for i in 0u64..s.templates.len() {
+        if s.templates[i].name == name { return i }
+    }
+    0u64
+}
+
+priv fn python_static_source() -> str {
+    let code: str = """
+def format_value(value):
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, bytes):
+        return "x'" + value.hex() + "'"
+    if isinstance(value, str):
+        text = value.replace("\\\\", "\\\\\\\\")
+        text = text.replace("'", "\\\\'")
+        text = text.replace("\\n", "\\\\n")
+        text = text.replace("\\r", "\\\\r")
+        text = text.replace("\\t", "\\\\t")
+        return "'" + text + "'"
+    return repr(value)
+
+
+def run():
+    try:
+        with tempfile.TemporaryDirectory(prefix="bloodwitness-") as tmp:
+            db_path = os.path.join(tmp, "repro.db")
+            setup = sqlite3.connect(db_path, isolation_level=None, timeout=0.0)
+            try:
+                setup.execute("PRAGMA journal_mode=WAL")
+                setup.execute("PRAGMA busy_timeout=0")
+                setup.execute("PRAGMA wal_autocheckpoint=0")
+                if SCHEMA:
+                    setup.executescript(SCHEMA)
+                if DATA:
+                    setup.executescript(DATA)
+            finally:
+                setup.close()
+            conns = [
+                sqlite3.connect(db_path, isolation_level=None, timeout=0.0),
+                sqlite3.connect(db_path, isolation_level=None, timeout=0.0),
+            ]
+            try:
+                for connection in conns:
+                    connection.execute("PRAGMA busy_timeout=0")
+                for conn_index, sql, params in ACTIONS:
+                    cursor = conns[conn_index].execute(sql, params)
+                    if cursor.description is not None:
+                        cursor.fetchall()
+            finally:
+                for connection in conns:
+                    connection.close()
+            reader = sqlite3.connect(db_path, isolation_level=None, timeout=0.0)
+            try:
+                reader.execute("PRAGMA busy_timeout=0")
+                failures = []
+                for invariant in INVARIANTS:
+                    cursor = reader.execute(invariant["sql"])
+                    if invariant["kind"] == "empty":
+                        rows = cursor.fetchall()
+                        if len(rows) == 0:
+                            continue
+                        got = "%d rows" % len(rows)
+                        expected = "0 rows"
+                    else:
+                        row = cursor.fetchone()
+                        expected_value = invariant["expected"]
+                        if row is None:
+                            got = "<no row>"
+                            expected = format_value(expected_value)
+                        else:
+                            got_value = row[0]
+                            if got_value == expected_value and type(got_value) is type(expected_value):
+                                continue
+                            got = format_value(got_value)
+                            expected = format_value(expected_value)
+                    failures.append((invariant["id"], got, expected))
+            finally:
+                reader.close()
+        if failures:
+            for inv_id, got, expected in failures:
+                print(
+                    "BLOODWITNESS_REPRO: invariant %s violated sqlite=%s got=%s expected=%s"
+                    % (inv_id, sqlite3.sqlite_version, got, expected)
+                )
+            return 1
+        print(
+            "BLOODWITNESS_REPRO: no violation scenario=%s sqlite=%s"
+            % (SCENARIO, sqlite3.sqlite_version)
+        )
+        return 0
+    except sqlite3.Error as exc:
+        message = str(exc).replace("\\n", " ").replace("\\r", " ")
+        print("BLOODWITNESS_REPRO_ERROR: %s" % (message,))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(run())
+"""
+    code
+}
+
 /// Emit a standalone Python 3 reproducer using only the standard library.
 pub fn emit_python(s: model.Scenario, plan: Vec<model.Action>, expected_ids: Vec<str>) -> str {
-    let _ = s
-    let _ = plan
     let _ = expected_ids
-    "# repro emitter not implemented yet\nimport sys\nsys.exit(2)\n"
+    let out: str = ""
+    out.push("#!/usr/bin/env python3\n")
+    out.push("\"\"\"bloodwitness reproducer for scenario: ")
+    out.push(py_escape_text(s.name))
+    out.push("\n\nGenerated by bloodwitness. Uses only the Python standard library and stock sqlite3.\n\"\"\"\n\n")
+    out.push("import os\nimport sqlite3\nimport sys\nimport tempfile\n\n")
+    out.push("SCENARIO = ")
+    out.push(py_string(s.name))
+    out.push("\nSCHEMA = ")
+    out.push(py_string(s.schema_sql))
+    out.push("\nDATA = ")
+    out.push(py_string(s.data_sql))
+    out.push("\nACTIONS = [\n")
+    for i in 0u64..plan.len() {
+        let conn_index: u64 = plan[i].conn
+        let step_index: u64 = plan[i].step
+        let template_name: str = s.instances[conn_index].template.clone()
+        let tpl_index: u64 = template_index(s, template_name)
+        let sql: str = s.templates[tpl_index].steps[step_index].sql.clone()
+        let placeholders: u64 = count_placeholders(sql)
+        let available: u64 = s.instances[conn_index].params.len()
+        let bind_count: u64 = if placeholders < available { placeholders } else { available }
+        out.push("    (")
+        out.push_u64(conn_index)
+        out.push(", ")
+        out.push(py_string(sql))
+        out.push(", [")
+        for p in 0u64..bind_count {
+            if p > 0u64 { out.push(", ") }
+            emit_param(mut out, s.instances[conn_index].params[p].clone())
+        }
+        out.push("]),\n")
+    }
+    out.push("]\nINVARIANTS = [\n")
+    for i in 0u64..s.invariants.len() {
+        out.push("    {\"id\": ")
+        out.push(py_string(s.invariants[i].id))
+        out.push(", \"sql\": ")
+        out.push(py_string(s.invariants[i].sql))
+        out.push(", ")
+        let kind: model.InvariantKind = s.invariants[i].kind.clone()
+        match kind {
+            model.InvariantKind.Empty => {
+                out.push("\"kind\": \"empty\"")
+            },
+            model.InvariantKind.Scalar { expected } => {
+                out.push("\"kind\": \"scalar\", \"expected\": ")
+                emit_param(mut out, expected)
+            },
+        }
+        out.push("},\n")
+    }
+    out.push("]\n\n")
+    out.push(python_static_source())
+    out
 }
 
 /// Encode a replay plan as a deterministic textual token.
 pub fn replay_token(plan: Vec<model.Action>) -> str {
-    let _ = plan
-    "bw1:0:"
+    let out: str = "bw1:"
+    out.push_u64(plan.len())
+    out.push(":")
+    for i in 0u64..plan.len() {
+        if i > 0u64 { out.push(",") }
+        out.push_u64(plan[i].conn)
+        out.push(".")
+        out.push_u64(plan[i].step)
+    }
+    out
+}
+
+priv fn parse_decimal(text: str, what: str) -> u64 fails { model.Error } {
+    if text.len() == 0u64 {
+        fail .Message { msg: "$what: empty decimal integer" }
+    }
+    let b: [u8] = text
+    if b.len() > 1u64 && b[0u64] == 48u8 {
+        fail .Message { msg: "$what: leading zeros are not allowed in '$text'" }
+    }
+    let value: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 {
+            fail .Message { msg: "$what: expected a decimal integer, got '$text'" }
+        }
+        let digit: u64 = (c - 48u8).to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 {
+            fail .Message { msg: "$what: integer overflow in '$text'" }
+        }
+        value = value * 10u64 + digit
+    }
+    value
 }
 
 /// Decode a replay token emitted by `replay_token`.
 pub fn parse_token(token: str) -> Vec<model.Action> fails { model.Error } {
-    let _ = token
-    fail .Message { msg: "replay token parser not implemented yet" }
+    if !token.starts_with("bw1:") {
+        fail .Message { msg: "replay token: expected prefix 'bw1:', got '$token'" }
+    }
+    let rest: str = token[4u64..token.len()].clone()
+    let halves: Vec<str> = std.text.split(rest, ":")
+    if halves.len() != 2u64 {
+        fail .Message { msg: "replay token: expected 'bw1:<count>:<actions>', got '$token'" }
+    }
+    let count: u64 = parse_decimal(halves[0u64], "replay token action count")?
+    let body: str = halves[1u64].clone()
+    if count == 0u64 {
+        if body.len() != 0u64 {
+            fail .Message { msg: "replay token: count is 0 but actions were listed: '$body'" }
+        }
+        let empty: Vec<model.Action> = Vec.new()
+        return empty
+    }
+    if body.len() == 0u64 {
+        fail .Message { msg: "replay token: count is $count but no actions were listed" }
+    }
+    let parts: Vec<str> = std.text.split(body, ",")
+    if parts.len() != count {
+        fail .Message { msg: "replay token: count is $count but found ${parts.len()} actions" }
+    }
+    let actions: Vec<model.Action> = Vec.with_capacity(count)
+    for i in 0u64..parts.len() {
+        let part: str = parts[i].clone()
+        if part.len() == 0u64 {
+            fail .Message { msg: "replay token: empty action at position ${i + 1u64}" }
+        }
+        let fields: Vec<str> = std.text.split(part, ".")
+        if fields.len() != 2u64 {
+            fail .Message { msg: "replay token: action ${i + 1u64} must be '<conn>.<step>', got '$part'" }
+        }
+        let conn: u64 = parse_decimal(fields[0u64], "replay token action ${i + 1u64} connection")?
+        let step: u64 = parse_decimal(fields[1u64], "replay token action ${i + 1u64} step")?
+        actions.push(model.Action { conn, step })
+    }
+    actions
+}
+
+priv fn extract_sqlite_version(marker: str) -> str {
+    let found: Option<u64> = std.text.find_sub_in(marker, 0u64, marker.len(), "sqlite=")
+    match found {
+        Option.None => "unknown",
+        Option.Some(at) => {
+            let start: u64 = at + 7u64
+            if start >= marker.len() { return "unknown" }
+            let m: [u8] = marker
+            let end: u64 = start
+            while end < m.len() && m[end] > 32u8 && m[end] != 61u8 {
+                end += 1u64
+            }
+            if end == start {
+                "unknown"
+            } else {
+                marker[start..end].clone()
+            }
+        },
+    }
+}
+
+priv fn concise_stream(text: str) -> str {
+    let cleaned: str = text.trim().replace("\r", "").replace("\n", " | ")
+    if cleaned.len() <= 400u64 { return cleaned }
+    let cut: u64 = cleaned.floor_char_boundary(400u64)
+    let out: str = cleaned[0u64..cut].clone()
+    out.push("...")
+    out
+}
+
+priv fn concise_detail(exit_code: i64, stdout: str, stderr: str) -> str {
+    let out: str = "exit=$exit_code"
+    let out_text: str = concise_stream(stdout)
+    if out_text.len() > 0u64 {
+        out.push("; stdout: ")
+        out.push(out_text)
+    }
+    let err_text: str = concise_stream(stderr)
+    if err_text.len() > 0u64 {
+        out.push("; stderr: ")
+        out.push(err_text)
+    }
+    out
 }
 
 /// Write the reproducer to probe_path, run it with stock python3, and check for the expected marker.
 pub fn stock_verify(source: str, probe_path: str, expected_invariant: str, python_exe: str) -> StockResult needs { std.sys.Fs, std.sys.Process } fails { model.Error } {
-    let _ = source
-    let _ = probe_path
-    let _ = expected_invariant
-    let _ = python_exe
-    fail .Message { msg: "stock verifier not implemented yet" }
+    try {
+        std.sys.write_text(probe_path, source)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Message { msg: "cannot write repro probe $probe_path: $kind" }
+    }
+    let cmd: std.sys.Command = std.sys.command(python_exe)
+    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, "-B")
+    std.sys.arg(mut cmd, probe_path)
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.TimedOut {
+                return StockResult {
+                    verified: false,
+                    exit_code: -1i64,
+                    sqlite_version: "unknown",
+                    marker: "",
+                    detail: "python probe timed out after 10s",
+                }
+            }
+            fail .Message { msg: "cannot run Python $python_exe; install Python 3 or pass --python" }
+        },
+    }
+    let stdout: str = out.stdout.clone()
+    let stderr: str = out.stderr.clone()
+    let exit_code: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { .. } => -1i64,
+        std.sys.Exit.Unknown => -1i64,
+    }
+    let marker: str = ""
+    for line in stdout.lines() {
+        if line.contains("BLOODWITNESS_REPRO:") {
+            marker = line.clone()
+            break
+        }
+    }
+    let sqlite_version: str = if marker.len() > 0u64 {
+        extract_sqlite_version(marker)
+    } else {
+        "unknown"
+    }
+    let matches_expected: bool = if expected_invariant.len() == 0u64 {
+        marker.len() > 0u64
+    } else {
+        stdout.contains("BLOODWITNESS_REPRO: invariant $expected_invariant violated")
+    }
+    let verified: bool = exit_code == 1i64 && matches_expected
+    let detail: str = concise_detail(exit_code, stdout, stderr)
+    StockResult {
+        verified,
+        exit_code,
+        sqlite_version,
+        marker,
+        detail,
+    }
 }

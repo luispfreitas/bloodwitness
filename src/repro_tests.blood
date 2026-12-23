@@ -1,0 +1,424 @@
+namespace repro
+
+priv fn act(conn: u64, step: u64) -> model.Action {
+    model.Action { conn, step }
+}
+
+priv fn booking_scenario() -> model.Scenario {
+    model.Scenario {
+        version: 1u64,
+        name: "booking",
+        description: "Double-booking: two check-then-act bookers both reserve room 1 on day 5.",
+        schema_sql: "CREATE TABLE bookings (\n  id INTEGER PRIMARY KEY,\n  room INTEGER NOT NULL,\n  day INTEGER NOT NULL,\n  who TEXT NOT NULL\n);\nCREATE INDEX bookings_room_day ON bookings(room, day);\n",
+        data_sql: "INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');\n",
+        templates: [
+            model.Template {
+                name: "book",
+                steps: [
+                    model.Step {
+                        id: "check",
+                        sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
+                        when: .None,
+                        save: .Some("existing"),
+                    },
+                    model.Step {
+                        id: "insert",
+                        sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
+                        when: .Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+                        save: .None,
+                    },
+                ],
+            },
+        ],
+        instances: [
+            model.Instance { name: "T1", template: "book", params: [model.ParamValue.Str { v: "alice" }] },
+            model.Instance { name: "T2", template: "book", params: [model.ParamValue.Str { v: "bob" }] },
+        ],
+        invariants: [
+            model.Invariant {
+                id: "no_double_booking",
+                sql: "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)",
+                kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+                description: "A room can have at most one booking per day.",
+            },
+        ],
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+priv fn booking_fixed_scenario() -> model.Scenario {
+    model.Scenario {
+        version: 1u64,
+        name: "booking_fixed",
+        description: "Double-booking fixed: BEGIN IMMEDIATE serializes the check-then-act transaction.",
+        schema_sql: "CREATE TABLE bookings (\n  id INTEGER PRIMARY KEY,\n  room INTEGER NOT NULL,\n  day INTEGER NOT NULL,\n  who TEXT NOT NULL\n);\nCREATE INDEX bookings_room_day ON bookings(room, day);\n",
+        data_sql: "INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');\n",
+        templates: [
+            model.Template {
+                name: "book",
+                steps: [
+                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None },
+                    model.Step {
+                        id: "check",
+                        sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
+                        when: .None,
+                        save: .Some("existing"),
+                    },
+                    model.Step {
+                        id: "insert",
+                        sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
+                        when: .Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+                        save: .None,
+                    },
+                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None },
+                ],
+            },
+        ],
+        instances: [
+            model.Instance { name: "T1", template: "book", params: [model.ParamValue.Str { v: "alice" }] },
+            model.Instance { name: "T2", template: "book", params: [model.ParamValue.Str { v: "bob" }] },
+        ],
+        invariants: [
+            model.Invariant {
+                id: "no_double_booking",
+                sql: "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)",
+                kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+                description: "A room can have at most one booking per day.",
+            },
+        ],
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+priv fn escaping_scenario() -> model.Scenario {
+    model.Scenario {
+        version: 1u64,
+        name: "escaping",
+        description: "SQL, parameters and expectations with quotes, backslashes, newlines and non-ASCII text.",
+        schema_sql: "CREATE TABLE items (k INTEGER PRIMARY KEY, s TEXT); -- \"\"\" \\ café\n",
+        data_sql: "INSERT INTO items(k, s) VALUES (1, 'seed');\n",
+        templates: [
+            model.Template {
+                name: "add",
+                steps: [
+                    model.Step {
+                        id: "insert",
+                        sql: "INSERT INTO items(k, s) VALUES (?, ?); -- \"\"\" \\ café\n",
+                        when: .None,
+                        save: .None,
+                    },
+                ],
+            },
+        ],
+        instances: [
+            model.Instance {
+                name: "T1",
+                template: "add",
+                params: [
+                    model.ParamValue.Int { v: 2i64 },
+                    model.ParamValue.Str { v: "naïve ' \" \\ line\n2" },
+                ],
+            },
+            model.Instance {
+                name: "T2",
+                template: "add",
+                params: [
+                    model.ParamValue.Int { v: 3i64 },
+                    model.ParamValue.Str { v: "other" },
+                ],
+            },
+        ],
+        invariants: [
+            model.Invariant {
+                id: "no_escaped_row",
+                sql: "SELECT k FROM items WHERE k = 2",
+                kind: model.InvariantKind.Empty,
+                description: "row k=2 must not exist",
+            },
+            model.Invariant {
+                id: "k_is_one",
+                sql: "SELECT k FROM items WHERE k = 1",
+                kind: model.InvariantKind.Scalar { expected: model.ParamValue.Str { v: "wrong" } },
+                description: "deliberately mismatched string expectation",
+            },
+            model.Invariant {
+                id: "escaped_value",
+                sql: "SELECT s FROM items WHERE k = 2",
+                kind: model.InvariantKind.Scalar { expected: model.ParamValue.Str { v: "naïve ' \" \\ line\n2" } },
+                description: "bound parameter round-trips",
+            },
+        ],
+        limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+    }
+}
+
+priv fn error_scenario() -> model.Scenario {
+    model.Scenario {
+        version: 1u64,
+        name: "failing_sql",
+        description: "The plan violates a UNIQUE constraint, so the repro must report a SQLite error.",
+        schema_sql: "CREATE TABLE t (k INTEGER PRIMARY KEY);\n",
+        data_sql: "INSERT INTO t(k) VALUES (1);\n",
+        templates: [
+            model.Template {
+                name: "noop",
+                steps: [
+                    model.Step { id: "select", sql: "SELECT 1", when: .None, save: .None },
+                ],
+            },
+            model.Template {
+                name: "dup",
+                steps: [
+                    model.Step { id: "select", sql: "SELECT 1", when: .None, save: .None },
+                    model.Step { id: "insert", sql: "INSERT INTO t(k) VALUES (?)", when: .None, save: .None },
+                ],
+            },
+        ],
+        instances: [
+            model.Instance { name: "T1", template: "dup", params: [model.ParamValue.Int { v: 1i64 }] },
+            model.Instance { name: "T2", template: "noop", params: [] },
+        ],
+        invariants: [
+            model.Invariant {
+                id: "trivial",
+                sql: "SELECT 0",
+                kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+                description: "trivial passing invariant",
+            },
+        ],
+        limits: model.Limits { max_schedules: 10u64, max_depth: 4u64 },
+    }
+}
+
+priv fn token_err(token: str) -> str {
+    try {
+        let _ = parse_token(token)?
+        ""
+    } catch {
+        model.Error.Message { msg } => msg.clone(),
+    }
+}
+
+test "replay tokens round-trip and encode deterministically" {
+    let empty: Vec<model.Action> = Vec.new()
+    assert replay_token(empty) == "bw1:0:"
+    let parsed_empty = parse_token("bw1:0:")?
+    assert parsed_empty.len() == 0u64
+    let plan: Vec<model.Action> = Vec.new()
+    plan.push(act(0, 0))
+    plan.push(act(1, 0))
+    plan.push(act(0, 1))
+    plan.push(act(1, 1))
+    let token = replay_token(plan)
+    assert token == "bw1:4:0.0,1.0,0.1,1.1"
+    let round = parse_token(token)?
+    assert round.len() == 4u64
+    for i in 0u64..plan.len() {
+        assert round[i].conn == plan[i].conn && round[i].step == plan[i].step
+    }
+    assert replay_token(round) == token
+    let big = parse_token("bw1:2:12.340,1.0")?
+    assert big.len() == 2u64 && big[0].conn == 12u64 && big[0].step == 340u64
+    assert big[1].conn == 1u64 && big[1].step == 0u64
+}
+
+test "malformed replay tokens are rejected with clear errors" {
+    let bads: Vec<str> = Vec.new()
+    bads.push("")
+    bads.push("bw1")
+    bads.push("bw2:0:")
+    bads.push("bw1:")
+    bads.push("bw1:x:0.0")
+    bads.push("bw1:0:0.0")
+    bads.push("bw1:1:")
+    bads.push("bw1:1:0")
+    bads.push("bw1:1:0.0.1")
+    bads.push("bw1:1:0.0,")
+    bads.push("bw1:1:0.0,1.1")
+    bads.push("bw1:1:a.0")
+    bads.push("bw1:1:0.0 ")
+    bads.push("bw1:1: 0.0")
+    bads.push("bw1:1:-1.0")
+    bads.push("bw1:1:0.-1")
+    bads.push("bw1:01:0.0")
+    bads.push("bw1:1:0.0:extra")
+    bads.push("bw1:999999999999999999999999999999:0.0")
+    for bad in bads {
+        let msg = token_err(bad)
+        assert msg.len() > 0u64
+        assert msg.contains("replay token")
+    }
+}
+
+test "booking double-book repro emits deterministic Python and stock-verifies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let s = booking_scenario()
+        let plan: Vec<model.Action> = Vec.new()
+        plan.push(act(0, 0))
+        plan.push(act(1, 0))
+        plan.push(act(0, 1))
+        plan.push(act(1, 1))
+        let ids: Vec<str> = Vec.new()
+        ids.push("no_double_booking")
+        let src = emit_python(s, plan, ids)
+        let src2 = emit_python(s, plan, ids)
+        assert src == src2
+        assert src.starts_with("#!/usr/bin/env python3\n")
+        assert src.contains("Generated by bloodwitness")
+        assert src.contains("standard library") && src.contains("stock sqlite3")
+        assert src.contains("import sqlite3")
+        assert src.contains("ACTIONS = [")
+        assert src.contains("no_double_booking")
+        let imports_ok: bool = true
+        for line in src.lines() {
+            if line.starts_with("import ") {
+                let rest: str = line[7u64..line.len()].clone()
+                if rest != "os" && rest != "sqlite3" && rest != "sys" && rest != "tempfile" {
+                    imports_ok = false
+                }
+            }
+        }
+        assert imports_ok
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bw-repro")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let probe: str = std.r#test.TempDir.join(td, "probe.py")?
+        let res = stock_verify(src, probe, "no_double_booking", "python3")?
+        assert res.verified
+        assert res.exit_code == 1i64
+        assert res.sqlite_version != "unknown"
+        assert res.marker.starts_with("BLOODWITNESS_REPRO: invariant no_double_booking violated")
+        assert res.marker.contains("sqlite=")
+        assert res.marker.contains("got=1 expected=0")
+        assert res.detail.contains("BLOODWITNESS_REPRO: invariant no_double_booking violated")
+    }
+}
+
+test "fixed booking plan runs clean on stock SQLite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let s = booking_fixed_scenario()
+        let plan: Vec<model.Action> = Vec.new()
+        plan.push(act(0, 0))
+        plan.push(act(0, 1))
+        plan.push(act(0, 2))
+        plan.push(act(0, 3))
+        plan.push(act(1, 0))
+        plan.push(act(1, 1))
+        plan.push(act(1, 3))
+        let ids: Vec<str> = Vec.new()
+        ids.push("no_double_booking")
+        let src = emit_python(s, plan, ids)
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bw-repro")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let probe: str = std.r#test.TempDir.join(td, "probe.py")?
+        let res = stock_verify(src, probe, "no_double_booking", "python3")?
+        assert !res.verified
+        assert res.exit_code == 0i64
+        assert res.marker.starts_with("BLOODWITNESS_REPRO: no violation scenario=booking_fixed")
+        assert res.sqlite_version != "unknown"
+        assert res.detail.contains("BLOODWITNESS_REPRO: no violation")
+    }
+}
+
+test "emitter escapes arbitrary SQL/params and checks empty plus string invariants" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let s = escaping_scenario()
+        let plan: Vec<model.Action> = Vec.new()
+        plan.push(act(0, 0))
+        let ids: Vec<str> = Vec.new()
+        ids.push("no_escaped_row")
+        let src = emit_python(s, plan, ids)
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bw-repro")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let probe: str = std.r#test.TempDir.join(td, "probe.py")?
+        let res = stock_verify(src, probe, "no_escaped_row", "python3")?
+        assert res.verified
+        assert res.exit_code == 1i64
+        assert res.marker.starts_with("BLOODWITNESS_REPRO: invariant no_escaped_row violated")
+        assert res.marker.contains("got=1 rows expected=0 rows")
+        assert res.detail.contains("invariant no_escaped_row violated")
+        let res2 = stock_verify(src, probe, "k_is_one", "python3")?
+        assert res2.verified
+        assert res2.exit_code == 1i64
+        assert res2.detail.contains("invariant k_is_one violated")
+        assert res2.detail.contains("got=1 expected='wrong'")
+        assert !res2.detail.contains("invariant escaped_value violated")
+    }
+}
+
+test "emitted repro reports SQLite errors as BLOODWITNESS_REPRO_ERROR and exits 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let s = error_scenario()
+        let plan: Vec<model.Action> = Vec.new()
+        plan.push(act(0, 1))
+        let ids: Vec<str> = Vec.new()
+        let src = emit_python(s, plan, ids)
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bw-repro")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let probe: str = std.r#test.TempDir.join(td, "probe.py")?
+        let res = stock_verify(src, probe, "trivial", "python3")?
+        assert !res.verified
+        assert res.exit_code == 2i64
+        assert res.marker == ""
+        assert res.sqlite_version == "unknown"
+        assert res.detail.contains("BLOODWITNESS_REPRO_ERROR:")
+        assert res.detail.contains("UNIQUE constraint failed")
+    }
+}
+
+test "stock_verify enforces exit code, marker id and sqlite version parsing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bw-repro")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let probe: str = std.r#test.TempDir.join(td, "probe.py")?
+        let ok_src = "import sys\nprint('BLOODWITNESS_REPRO: invariant boom violated sqlite=9.9.9 got=1 expected=0')\nsys.exit(1)\n"
+        let res = stock_verify(ok_src, probe, "boom", "python3")?
+        assert res.verified
+        assert res.exit_code == 1i64
+        assert res.sqlite_version == "9.9.9"
+        assert res.marker == "BLOODWITNESS_REPRO: invariant boom violated sqlite=9.9.9 got=1 expected=0"
+        let mismatch = stock_verify(ok_src, probe, "other", "python3")?
+        assert !mismatch.verified
+        assert mismatch.exit_code == 1i64
+        assert mismatch.sqlite_version == "9.9.9"
+        let any_violation = stock_verify(ok_src, probe, "", "python3")?
+        assert any_violation.verified
+        assert any_violation.exit_code == 1i64
+        let err_src = "import sys\nprint('BLOODWITNESS_REPRO_ERROR: boom')\nsys.exit(2)\n"
+        let res_err = stock_verify(err_src, probe, "boom", "python3")?
+        assert !res_err.verified
+        assert res_err.exit_code == 2i64
+        assert res_err.marker == ""
+        assert res_err.sqlite_version == "unknown"
+        assert res_err.detail.contains("BLOODWITNESS_REPRO_ERROR: boom")
+        let clean_src = "import sys\nprint('BLOODWITNESS_REPRO: no violation scenario=x sqlite=9.9.9')\nsys.exit(0)\n"
+        let res_clean = stock_verify(clean_src, probe, "boom", "python3")?
+        assert !res_clean.verified
+        assert res_clean.exit_code == 0i64
+        assert res_clean.marker.contains("no violation")
+        assert res_clean.sqlite_version == "9.9.9"
+        let no_sql = "import sys\nprint('BLOODWITNESS_REPRO: invariant boom violated got=1')\nsys.exit(1)\n"
+        let res_no_sql = stock_verify(no_sql, probe, "boom", "python3")?
+        assert res_no_sql.verified
+        assert res_no_sql.sqlite_version == "unknown"
+        let sig_src = "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
+        let res_sig = stock_verify(sig_src, probe, "boom", "python3")?
+        assert !res_sig.verified
+        assert res_sig.exit_code == -1i64
+        let missing_msg = try {
+            let _ = stock_verify(ok_src, probe, "boom", "bw-no-such-python-xyz")?
+            ""
+        } catch {
+            model.Error.Message { msg } => msg.clone(),
+        }
+        assert missing_msg.contains("cannot run Python")
+        assert missing_msg.contains("install Python 3 or pass --python")
+        let bad_path: str = std.r#test.TempDir.join(td, "missing-dir/probe.py")?
+        let write_msg = try {
+            let _ = stock_verify(ok_src, bad_path, "boom", "python3")?
+            ""
+        } catch {
+            model.Error.Message { msg } => msg.clone(),
+        }
+        assert write_msg.contains("cannot write")
+    }
+}
