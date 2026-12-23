@@ -135,6 +135,18 @@ priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b) || b == '$'
+}
+
 priv fn ascii_upper_byte(b: u8) -> u8 {
     if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
 }
@@ -234,7 +246,7 @@ priv fn sql_is_row_query(sql: str) -> bool {
 
 /// Validate that SQL is a single non-empty statement, allowing a trailing semicolon
 /// and ignoring semicolons/placeholders inside strings, quoted identifiers, and comments.
-/// Returns the number of positional `?` placeholders.
+/// Returns the number of positional `?` placeholders; numbered and named ones are rejected.
 priv fn validate_sql(sql: str, ctx: str) -> u64 fails { model.Error } {
     let b: [u8] = sql
     let n: u64 = b.len
@@ -267,8 +279,17 @@ priv fn validate_sql(sql: str, ctx: str) -> u64 fails { model.Error } {
             i = skip_bracket_ident(b, i)
         } else if c == '?' {
             has_code = true
+            if i + 1u64 < n && is_ascii_digit(b[i + 1u64]) {
+                fail .Message {
+                    msg: "scenario: $ctx: numbered placeholders like ?1 are not supported; use plain ? and list the values in the step's params"
+                }
+            }
             placeholders += 1u64
             i += 1u64
+        } else if (c == ':' || c == '@' || c == '$') && i + 1u64 < n && is_ident_start(b[i + 1u64]) && !(i > 0u64 && is_ident_byte(b[i - 1u64])) {
+            fail .Message {
+                msg: "scenario: $ctx: named placeholders are not supported; use plain ? and list the values in the step's params"
+            }
         } else if c == ';' {
             let tail: u64 = skip_sql_ws_comments(sql, i + 1u64)
             if tail < n {
@@ -287,6 +308,58 @@ priv fn validate_sql(sql: str, ctx: str) -> u64 fails { model.Error } {
         fail .Message { msg: "scenario: $ctx: SQL must not be empty" }
     }
     placeholders
+}
+
+/// Index just past the identifier (bare or quoted) starting at `start`.
+priv fn skip_ident(b: [u8], start: u64) -> u64 {
+    if start >= b.len { return start }
+    let c: u8 = b[start]
+    if c == '"' || c == '`' || c == '\'' { return skip_quoted(b, start, c) }
+    if c == '[' { return skip_bracket_ident(b, start) }
+    let i: u64 = start
+    while i < b.len && is_ident_byte(b[i]) { i += 1u64 }
+    i
+}
+
+/// The identifier in `sql[start..end]` without its quotes.
+priv fn ident_text(sql: str, start: u64, end: u64) -> str {
+    let b: [u8] = sql
+    if end > start + 1u64 && (b[start] == '"' || b[start] == '`' || b[start] == '\'' || b[start] == '[') {
+        return sql[start + 1u64..end - 1u64].clone()
+    }
+    sql[start..end].clone()
+}
+
+/// True when a script sets `PRAGMA foreign_keys`. That setting belongs to the connection
+/// that runs it, so in `schema` or `data` it never reaches the modelled connections.
+priv fn sets_foreign_keys(sql: str) -> bool {
+    let b: [u8] = sql
+    let n: u64 = b.len
+    let i: u64 = skip_sql_ws_comments(sql, 0u64)
+    while i < n {
+        let c: u8 = b[i]
+        if is_ident_start(c) || c == '"' || c == '`' || c == '\'' || c == '[' {
+            let end: u64 = skip_ident(b, i)
+            let is_pragma: bool = kw_eq(sql[i..end].clone(), "PRAGMA")
+            i = skip_sql_ws_comments(sql, end)
+            if is_pragma {
+                let name_start: u64 = i
+                let name_end: u64 = skip_ident(b, name_start)
+                i = skip_sql_ws_comments(sql, name_end)
+                if i < n && b[i] == '.' {
+                    name_start = skip_sql_ws_comments(sql, i + 1u64)
+                    name_end = skip_ident(b, name_start)
+                    i = skip_sql_ws_comments(sql, name_end)
+                }
+                if i < n && (b[i] == '=' || b[i] == '(') && kw_eq(ident_text(sql, name_start, name_end), "foreign_keys") {
+                    return true
+                }
+            }
+        } else {
+            i = skip_sql_ws_comments(sql, i + 1u64)
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -328,7 +401,56 @@ priv fn expected_value(val: toml.Value, what: str) -> model.ParamValue fails { m
 }
 
 priv fn valid_guard_op(op: str) -> bool {
-    op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge"
+    op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge" ||
+        op == "is_null" || op == "not_null"
+}
+
+/// Guard value: absent for is_null/not_null, integer or text for eq/ne, integer otherwise.
+priv fn guard_value(wt: toml.Value, op: str, ctx: str) -> model.ParamValue fails { model.Error } {
+    if op == "is_null" || op == "not_null" {
+        if wt.get("value").is_some() {
+            fail .Message { msg: "scenario: $ctx: op '$op' takes no value" }
+        }
+        return .Null
+    }
+    let raw: toml.Value = get_required(wt, "value", ctx)?
+    if op == "eq" || op == "ne" {
+        if raw is toml.Value.Str { v: s } { return .Str { v: s.clone() } }
+        if raw is toml.Value.Int { v: n } { return .Int { v: n } }
+        fail .Message {
+            msg: "scenario: 'value' in $ctx must be an integer or string (found ${type_name(raw)})"
+        }
+    }
+    .Int { v: as_int(raw, "'value' in $ctx (op '$op')")? }
+}
+
+/// Parse one entry of a step's `params`: a literal, `{ param = i }`, or `{ var = "x" }`.
+priv fn parse_binding(val: toml.Value, ctx: str, saved: Vec<str>) -> model.Binding fails { model.Error } {
+    if val is toml.Value.Table { .. } {
+        check_unknown_keys(val, ["param", "var"], ctx)?
+        let has_param: bool = val.get("param").is_some()
+        let has_var: bool = val.get("var").is_some()
+        if has_param == has_var {
+            fail .Message { msg: "scenario: $ctx must have exactly one of 'param' or 'var'" }
+        }
+        if has_param {
+            let idx: i64 = int_field(val, "param", ctx)?
+            if idx < 0i64 {
+                fail .Message { msg: "scenario: $ctx: param index must not be negative (found $idx)" }
+            }
+            return .Param { index: idx.to_u64() }
+        }
+        let name: str = str_field(val, "var", ctx)?
+        if !vec_has_str(saved, name) {
+            fail .Message { msg: "scenario: $ctx uses variable '$name', which no earlier step of the template saves" }
+        }
+        return .Var { name: name }
+    }
+    if val is toml.Value.Int { v: n } { return .Literal { value: .Int { v: n } } }
+    if val is toml.Value.Str { v: s } { return .Literal { value: .Str { v: s.clone() } } }
+    fail .Message {
+        msg: "scenario: $ctx must be an integer, a string, { param = <index> }, or { var = \"<name>\" } (found ${type_name(val)})"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -369,10 +491,45 @@ priv fn parse_limits(maybe: Option<toml.Value>) -> model.Limits fails { model.Er
     model.Limits { max_schedules: max_schedules, max_depth: max_depth }
 }
 
-priv fn parse_step(item: toml.Value, tname: str, idx: u64) -> (model.Step, u64) fails { model.Error } {
+/// Parse the optional `[connection]` table. The flag is true when `foreign_keys` was given.
+priv fn parse_connection(maybe: Option<toml.Value>) -> (model.Connection, bool) fails { model.Error } {
+    let conn: model.Connection = model.default_connection()
+    let fk_given: bool = false
+    if maybe is .Some(raw) {
+        let tbl: toml.Value = as_table(raw, "connection")?
+        check_unknown_keys(tbl, ["foreign_keys", "on_stale_snapshot"], "connection")?
+        if tbl.get("foreign_keys") is .Some(x) {
+            if x is toml.Value.Bool { v: on } {
+                conn.foreign_keys = on
+                fk_given = true
+            } else {
+                fail .Message { msg: "scenario: 'foreign_keys' in connection must be true or false (found ${type_name(x)})" }
+            }
+        }
+        if tbl.get("on_stale_snapshot") is .Some(x) {
+            let policy: str = as_str(x, "'on_stale_snapshot' in connection")?
+            if policy == "report" {
+                conn.on_stale_snapshot = .Report
+            } else if policy == "retry" {
+                conn.on_stale_snapshot = .Retry
+            } else if policy == "fail" {
+                conn.on_stale_snapshot = .Fail
+            } else {
+                fail .Message {
+                    msg: "scenario: connection.on_stale_snapshot '$policy' is invalid (expected \"report\", \"retry\", or \"fail\")"
+                }
+            }
+        }
+    }
+    (conn, fk_given)
+}
+
+/// Parse one step. `saved` lists the variables saved by earlier steps of the template.
+/// Also returns how many instance params the step needs.
+priv fn parse_step(item: toml.Value, tname: str, idx: u64, saved: Vec<str>) -> (model.Step, u64) fails { model.Error } {
     let base_ctx: str = "template '$tname' step $idx"
     let tbl: toml.Value = as_table(item, base_ctx)?
-    check_unknown_keys(tbl, ["id", "sql", "when", "save"], base_ctx)?
+    check_unknown_keys(tbl, ["id", "sql", "when", "save", "params"], base_ctx)?
 
     let id_val: str = "s$idx"
     let id_got: Option<toml.Value> = tbl.get("id")
@@ -407,10 +564,10 @@ priv fn parse_step(item: toml.Value, tname: str, idx: u64) -> (model.Step, u64) 
         }
         if !valid_guard_op(wop) {
             fail .Message {
-                msg: "scenario: $wctx: op '$wop' is invalid (expected one of eq, ne, lt, le, gt, ge)"
+                msg: "scenario: $wctx: op '$wop' is invalid (expected one of eq, ne, lt, le, gt, ge, is_null, not_null)"
             }
         }
-        let wval: i64 = int_field(wt, "value", wctx)?
+        let wval: model.ParamValue = guard_value(wt, wop, wctx)?
         when_opt = .Some(model.When { var: wvar, op: wop, value: wval })
     }
 
@@ -429,7 +586,28 @@ priv fn parse_step(item: toml.Value, tname: str, idx: u64) -> (model.Step, u64) 
         save_opt = .Some(sv)
     }
 
-    (model.Step { id: id_val, sql: sql, when: when_opt, save: save_opt }, placeholders)
+    let needed_params: u64 = placeholders
+    let bind_opt: Option<Vec<model.Binding>> = .None
+    if tbl.get("params") is .Some(_) {
+        let items: Vec<toml.Value> = array_field(tbl, "params", step_ctx)?
+        if items.len() != placeholders {
+            fail .Message {
+                msg: "scenario: $step_ctx has $placeholders placeholder(s) but its params list has ${items.len()} value(s)"
+            }
+        }
+        let bindings: Vec<model.Binding> = []
+        needed_params = 0u64
+        for i in 0..items.len() {
+            let binding: model.Binding = parse_binding(items[i], "$step_ctx params[$i]", saved)?
+            if binding is .Param { index } && index + 1u64 > needed_params {
+                needed_params = index + 1u64
+            }
+            bindings.push(binding)
+        }
+        bind_opt = .Some(bindings)
+    }
+
+    (model.Step { id: id_val, sql: sql, when: when_opt, save: save_opt, params: bind_opt }, needed_params)
 }
 
 priv fn parse_template(item: toml.Value, idx: u64, existing_names: Vec<str>) -> (model.Template, Vec<u64>) fails { model.Error } {
@@ -454,9 +632,11 @@ priv fn parse_template(item: toml.Value, idx: u64, existing_names: Vec<str>) -> 
     }
     let steps: Vec<model.Step> = []
     let placeholders: Vec<u64> = []
+    let saved: Vec<str> = []
     for i in 0..step_vals.len() {
-        let res: (model.Step, u64) = parse_step(step_vals[i], tname, i)?
+        let res: (model.Step, u64) = parse_step(step_vals[i], tname, i, saved)?
         let (step, ph) = res
+        if step.save is .Some(name) { saved.push(name.clone()) }
         steps.push(step)
         placeholders.push(ph)
     }
@@ -473,6 +653,9 @@ priv fn parse_invariant(item: toml.Value, idx: u64, existing_ids: Vec<str>) -> m
     }
     if vec_has_str(existing_ids, iid) {
         fail .Message { msg: "scenario: duplicate invariant id '$iid'" }
+    }
+    if iid == model.STALE_FINDING_ID {
+        fail .Message { msg: "scenario: invariant id '$iid' is reserved" }
     }
     let ictx: str = "invariant '$iid'"
     let desc: str = opt_str_field(tbl, "description", "", ictx)?
@@ -598,7 +781,7 @@ priv fn parse_root(root: toml.Value) -> model.Scenario fails { model.Error } {
     }
     check_unknown_keys(
         root,
-        ["version", "name", "description", "schema", "data", "templates", "instances", "invariants", "limits"],
+        ["version", "name", "description", "schema", "data", "templates", "instances", "invariants", "limits", "connection"],
         "top level",
     )?
 
@@ -616,6 +799,14 @@ priv fn parse_root(root: toml.Value) -> model.Scenario fails { model.Error } {
 
     let limits_raw: Option<toml.Value> = root.get("limits")
     let limits: model.Limits = parse_limits(limits_raw)?
+
+    let conn_res: (model.Connection, bool) = parse_connection(root.get("connection"))?
+    let (connection, fk_given) = conn_res
+    if !fk_given && (sets_foreign_keys(schema) || sets_foreign_keys(data)) {
+        fail .Message {
+            msg: "scenario: PRAGMA foreign_keys in schema/data applies only to the setup connection, not to the instances; set foreign_keys = true (or false) under [connection]"
+        }
+    }
 
     let template_vals: Vec<toml.Value> = array_field(root, "templates", "top level")?
     if template_vals.len() == 0u64 {
@@ -684,5 +875,6 @@ priv fn parse_root(root: toml.Value) -> model.Scenario fails { model.Error } {
         instances: instances,
         invariants: invariants,
         limits: limits,
+        connection: connection,
     }
 }

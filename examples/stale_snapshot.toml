@@ -1,12 +1,13 @@
-# bloodwitness scenario: stale snapshot, not a finding
+# bloodwitness scenario: stale snapshot aborts
 #
-# Two connections open explicit DEFERRED transactions, read the balance and
-# then try to withdraw 10. Both transactions cannot commit a write against the
-# same starting snapshot: the newer transaction's write is rejected by SQLite
-# WAL with SQLITE_BUSY_SNAPSHOT. Even in the serialized schedules both
-# withdrawals succeed (100 -> 90 -> 80), so no invariant is ever violated.
-# This scenario exercises stale-snapshot classification and should be clean
-# with stale_snapshots > 0.
+# Two connections open DEFERRED transactions, read the balance and then withdraw
+# 10. If the other connection commits between the read and the write, SQLite
+# rejects the write with SQLITE_BUSY_SNAPSHOT ("database is locked"), and no
+# busy_timeout helps. The balance is never wrong, but the withdrawal fails.
+#
+# The default reports this as status "stale_aborts" (exit 0). Under [connection],
+# on_stale_snapshot = "fail" turns it into a verified finding (exit 1), and "retry"
+# says the app already restarts the transaction, which makes this scenario clean.
 
 version = 1
 name = "stale_snapshot"

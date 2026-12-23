@@ -56,35 +56,24 @@ priv fn emit_param(mut out: str, value: model.ParamValue) {
     }
 }
 
-/// Count positional `?` placeholders outside SQL single/double-quoted literals.
-priv fn count_placeholders(sql: str) -> u64 {
-    let b: [u8] = sql
-    let n: u64 = b.len()
-    let i: u64 = 0u64
-    let count: u64 = 0u64
-    let quote: u8 = 0u8
-    while i < n {
-        let c: u8 = b[i]
-        if quote == 0u8 {
-            if c == 39u8 || c == 34u8 {
-                quote = c
-                i += 1u64
+/// Emit one bound value. A saved variable becomes `{"saved": name}`, which the script
+/// replaces with the value it read itself.
+priv fn emit_binding(mut out: str, binding: model.Binding, inst: model.Instance) {
+    match binding {
+        model.Binding.Literal { value } => emit_param(mut out, value),
+        model.Binding.Param { index } => {
+            if index < inst.params.len() {
+                emit_param(mut out, inst.params[index].clone())
             } else {
-                if c == 63u8 { count += 1u64 }
-                i += 1u64
+                out.push("None")
             }
-        } else if c == quote {
-            if i + 1u64 < n && b[i + 1u64] == quote {
-                i += 2u64
-            } else {
-                quote = 0u8
-                i += 1u64
-            }
-        } else {
-            i += 1u64
-        }
+        },
+        model.Binding.Var { name } => {
+            out.push("{\"saved\": ")
+            out.push(py_string(name))
+            out.push("}")
+        },
     }
-    count
 }
 
 priv fn template_index(s: model.Scenario, name: str) -> u64 {
@@ -117,7 +106,16 @@ def format_value(value):
     return repr(value)
 
 
+def is_busy_snapshot(exc):
+    # sqlite_errorcode needs Python 3.11+; older versions only have the message.
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is None:
+        return "database is locked" in str(exc)
+    return code == 517
+
+
 def run():
+    foreign_keys = "PRAGMA foreign_keys=%s" % ("ON" if FOREIGN_KEYS else "OFF")
     try:
         with tempfile.TemporaryDirectory(prefix="bloodwitness-") as tmp:
             db_path = os.path.join(tmp, "repro.db")
@@ -126,6 +124,7 @@ def run():
                 setup.execute("PRAGMA journal_mode=WAL")
                 setup.execute("PRAGMA busy_timeout=0")
                 setup.execute("PRAGMA wal_autocheckpoint=0")
+                setup.execute(foreign_keys)
                 if SCHEMA:
                     setup.executescript(SCHEMA)
                 if DATA:
@@ -139,10 +138,27 @@ def run():
             try:
                 for connection in conns:
                     connection.execute("PRAGMA busy_timeout=0")
-                for conn_index, sql, params in ACTIONS:
-                    cursor = conns[conn_index].execute(sql, params)
-                    if cursor.description is not None:
-                        cursor.fetchall()
+                    connection.execute(foreign_keys)
+                saved = [{}, {}]
+                for index, (conn_index, sql, params) in enumerate(ACTIONS):
+                    values = [
+                        saved[conn_index][p["saved"]] if isinstance(p, dict) else p
+                        for p in params
+                    ]
+                    try:
+                        cursor = conns[conn_index].execute(sql, values)
+                        rows = cursor.fetchall() if cursor.description is not None else []
+                    except sqlite3.OperationalError as exc:
+                        if index != STALE_ABORT_AT or not is_busy_snapshot(exc):
+                            raise
+                        print(
+                            "BLOODWITNESS_REPRO: invariant sqlite_busy_snapshot violated"
+                            " sqlite=%s got=SQLITE_BUSY_SNAPSHOT expected=ok"
+                            % (sqlite3.sqlite_version,)
+                        )
+                        return 1
+                    if index in SAVES:
+                        saved[conn_index][SAVES[index]] = rows[0][0] if rows else None
             finally:
                 for connection in conns:
                     connection.close()
@@ -197,9 +213,15 @@ if __name__ == "__main__":
     code
 }
 
-/// Emit a standalone Python 3 reproducer using only the standard library.
+/// Emit a standalone Python 3 reproducer using only the standard library. When
+/// `expected_ids` names the stale-snapshot finding, the last action is expected to fail
+/// with SQLITE_BUSY_SNAPSHOT.
 pub fn emit_python(s: model.Scenario, plan: Vec<model.Action>, expected_ids: Vec<str>) -> str {
-    let _ = expected_ids
+    let expects_stale: bool = false
+    for id in expected_ids {
+        if id == model.STALE_FINDING_ID { expects_stale = true }
+    }
+    let saves: str = ""
     let out: str = ""
     out.push("#!/usr/bin/env python3\n")
     out.push("\"\"\"bloodwitness reproducer for scenario: ")
@@ -212,28 +234,42 @@ pub fn emit_python(s: model.Scenario, plan: Vec<model.Action>, expected_ids: Vec
     out.push(py_string(s.schema_sql))
     out.push("\nDATA = ")
     out.push(py_string(s.data_sql))
-    out.push("\nACTIONS = [\n")
+    out.push("\nFOREIGN_KEYS = ")
+    out.push(if s.connection.foreign_keys { "True" } else { "False" })
+    out.push("\n# (connection, sql, params) in execution order\nACTIONS = [\n")
     for i in 0u64..plan.len() {
         let conn_index: u64 = plan[i].conn
         let step_index: u64 = plan[i].step
         let template_name: str = s.instances[conn_index].template.clone()
         let tpl_index: u64 = template_index(s, template_name)
-        let sql: str = s.templates[tpl_index].steps[step_index].sql.clone()
-        let placeholders: u64 = count_placeholders(sql)
-        let available: u64 = s.instances[conn_index].params.len()
-        let bind_count: u64 = if placeholders < available { placeholders } else { available }
+        let step: model.Step = s.templates[tpl_index].steps[step_index].clone()
+        let bindings: Vec<model.Binding> = engine.step_bindings(step)
+        if step.save is .Some(name) {
+            if saves.len() > 0u64 { saves.push(", ") }
+            saves.push_u64(i)
+            saves.push(": ")
+            saves.push(py_string(name))
+        }
         out.push("    (")
         out.push_u64(conn_index)
         out.push(", ")
-        out.push(py_string(sql))
+        out.push(py_string(step.sql))
         out.push(", [")
-        for p in 0u64..bind_count {
+        for p in 0u64..bindings.len() {
             if p > 0u64 { out.push(", ") }
-            emit_param(mut out, s.instances[conn_index].params[p].clone())
+            emit_binding(mut out, bindings[p].clone(), s.instances[conn_index])
         }
         out.push("]),\n")
     }
-    out.push("]\nINVARIANTS = [\n")
+    out.push("]\n# action index -> name for the first cell it reads\nSAVES = {")
+    out.push(saves)
+    out.push("}\n# action index expected to fail with SQLITE_BUSY_SNAPSHOT, if any\nSTALE_ABORT_AT = ")
+    if expects_stale && plan.len() > 0u64 {
+        out.push_u64(plan.len() - 1u64)
+    } else {
+        out.push("None")
+    }
+    out.push("\nINVARIANTS = [\n")
     for i in 0u64..s.invariants.len() {
         out.push("    {\"id\": ")
         out.push(py_string(s.invariants[i].id))

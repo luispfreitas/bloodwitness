@@ -382,7 +382,13 @@ priv fn check_core(opts: CheckOpts) -> u8 needs { std.sys.Fs, std.sys.Process, s
         return 2u8
     }
     if r.finding is .None {
-        let status: str = if r.bounded { "bounded_clean" } else { "clean" }
+        let status: str = if r.stale_snapshots > 0u64 && !(s.connection.on_stale_snapshot is .Retry) {
+            "stale_aborts"
+        } else if r.bounded {
+            "bounded_clean"
+        } else {
+            "clean"
+        }
         let stock: report.StockInfo = no_stock()
         let wrote: u8 = emit_check_text_or_json(s, opts.scenario_path, r, status, opts.repro_path, stock, opts.json)
         if wrote != 0u8 { return wrote }
@@ -446,6 +452,16 @@ priv fn validate_plan(s: model.Scenario, plan: Vec<model.Action>) fails { CmdErr
     }
 }
 
+/// The actions of `plan` that ran. The repro must not run a step whose guard skipped it,
+/// nor anything after an aborted step.
+priv fn executed_actions(plan: Vec<model.Action>, trace: Vec<model.TraceEvent>) -> Vec<model.Action> {
+    let out: Vec<model.Action> = Vec.new()
+    for i in 0..trace.len() {
+        if trace[i].status != "skipped" { out.push(plan[i]) }
+    }
+    out
+}
+
 priv fn replay_core(opts: ReplayOpts) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CmdError } {
     let s: model.Scenario = try {
         scenario.load(opts.scenario_path)?
@@ -462,15 +478,19 @@ priv fn replay_core(opts: ReplayOpts) -> u8 needs { std.sys.Fs, std.sys.Process,
         provide { std.sys.MemFs } {
             let template: Vec<u8> = engine.create_template(s)?
             let outcome: model.EvalOutcome = engine.evaluate_plan(s, template, plan, 0u64)?
-            report.summarize_outcome(move outcome)
+            let summary: report.EvalSummary = report.summarize_outcome(move outcome)
+            if summary.outcome == "stale_snapshot" && s.connection.on_stale_snapshot is .Fail {
+                summary.violations.push(explore.stale_violation(summary.trace))
+            }
+            summary
         }
     } catch {
         model.Error.Message { msg } => fail CmdError { kind: "runtime", msg: msg.clone() },
     }
-    if eval_summary.outcome == "completed" && eval_summary.violations.len() > 0u64 {
+    if eval_summary.violations.len() > 0u64 {
         let first_id: str = eval_summary.violations[0].id.clone()
         let ids: Vec<str> = collect_ids(eval_summary.violations, first_id)
-        let source: str = repro.emit_python(s, plan, ids)
+        let source: str = repro.emit_python(s, executed_actions(plan, eval_summary.trace), ids)
         ensure_dir(".blood")?
         let probe: str = ".blood/verify.py"
         let stock_res: repro.StockResult = try {

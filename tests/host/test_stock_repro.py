@@ -86,8 +86,14 @@ def guard_ok(guard: dict | None, variables: dict) -> bool:
     if var not in variables:
         return False
     op = guard.get("op", "eq")
-    value = guard["value"]
     got = variables[var]
+    if op == "is_null":
+        return got is None
+    if op == "not_null":
+        return got is not None
+    if got is None:
+        return False  # as in SQL, comparing NULL with anything is not true
+    value = guard["value"]
     if op == "eq":
         return got == value
     if op == "ne":
@@ -105,7 +111,7 @@ def guard_ok(guard: dict | None, variables: dict) -> bool:
 
 class EvalResult:
     def __init__(self, outcome: str, violations: list | None = None, detail: str = ""):
-        self.outcome = outcome  # completed | lock_wait | tx_failed
+        self.outcome = outcome  # completed | lock_wait | stale_snapshot | tx_failed
         self.violations = violations or []
         self.detail = detail
 
@@ -113,17 +119,53 @@ class EvalResult:
         return f"EvalResult({self.outcome!r}, violations={self.violations!r}, detail={self.detail!r})"
 
 
+class Unset(Exception):
+    """A step binds a variable that no executed step has saved."""
+
+
+def bound_params(step: dict, instance_params: list, variables: dict) -> list:
+    """Values for the step's placeholders, following docs/DESIGN.md section 1."""
+    if "params" not in step:
+        return list(instance_params)[: count_placeholders(step["sql"])]
+    values = []
+    for entry in step["params"]:
+        if not isinstance(entry, dict):
+            values.append(entry)
+        elif "param" in entry:
+            values.append(instance_params[entry["param"]])
+        elif entry["var"] in variables:
+            values.append(variables[entry["var"]])
+        else:
+            raise Unset(entry["var"])
+    return values
+
+
+def foreign_keys_pragma(scenario: dict) -> str:
+    on = scenario.get("connection", {}).get("foreign_keys", False)
+    return f"PRAGMA foreign_keys={'ON' if on else 'OFF'}"
+
+
+def template_bytes(scenario: dict) -> bytes:
+    """The seeded database, checkpointed so the main file is self-contained."""
+    with tempfile.TemporaryDirectory(prefix="bw-stock-") as td:
+        path = Path(td) / "template.db"
+        setup_db(path, scenario)
+        return path.read_bytes()
+
+
 def setup_db(path: Path, scenario: dict) -> None:
     conn = sqlite3.connect(str(path), isolation_level=None, timeout=0.0)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(foreign_keys_pragma(scenario))
         schema = scenario.get("schema", "")
         data = scenario.get("data", "")
         if schema.strip():
             conn.executescript(schema)
         if data.strip():
             conn.executescript(data)
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         conn.close()
 
@@ -155,7 +197,9 @@ def evaluate_invariants(db_path: Path, scenario: dict) -> list[tuple[str, str, s
         conn.close()
 
 
-def execute_schedule(scenario: dict, actions: list[tuple[int, int]]) -> EvalResult:
+def execute_schedule(
+    scenario: dict, actions: list[tuple[int, int]], template_db: bytes | None = None
+) -> EvalResult:
     """Execute (conn_index, step_index) actions on a fresh stock WAL database."""
     templates = {t["name"]: t for t in scenario["templates"]}
     instances = scenario["instances"]
@@ -163,13 +207,14 @@ def execute_schedule(scenario: dict, actions: list[tuple[int, int]]) -> EvalResu
     variables: list[dict] = [{}, {}]
     with tempfile.TemporaryDirectory(prefix="bw-stock-") as td:
         db_path = Path(td) / "scenario.db"
-        setup_db(db_path, scenario)
+        db_path.write_bytes(template_db or template_bytes(scenario))
         try:
             for _ in range(2):
                 c = sqlite3.connect(
                     str(db_path), isolation_level=None, timeout=0.0
                 )
                 c.execute("PRAGMA busy_timeout=0")
+                c.execute(foreign_keys_pragma(scenario))
                 conns.append(c)
             for conn_idx, step_idx in actions:
                 inst = instances[conn_idx]
@@ -178,36 +223,21 @@ def execute_schedule(scenario: dict, actions: list[tuple[int, int]]) -> EvalResu
                 if not guard_ok(step.get("when"), variables[conn_idx]):
                     continue
                 sql = step["sql"]
-                k = count_placeholders(sql)
-                params = list(inst.get("params", []))[:k]
-                if len(params) < k:
-                    return EvalResult("tx_failed", detail="not enough params")
                 try:
-                    if row_returning(sql):
-                        cur = conns[conn_idx].execute(sql, params) if k else conns[conn_idx].execute(sql)
-                        row = cur.fetchone()
-                        if "save" in step:
-                            if (
-                                row is None
-                                or row[0] is None
-                                or isinstance(row[0], bool)
-                                or not isinstance(row[0], int)
-                            ):
-                                return EvalResult(
-                                    "tx_failed",
-                                    detail=f"save {step['save']!r} failed (row={row!r})",
-                                )
-                            variables[conn_idx][step["save"]] = row[0]
-                    else:
-                        if k:
-                            conns[conn_idx].execute(sql, params)
-                        else:
-                            conns[conn_idx].execute(sql)
+                    params = bound_params(step, inst.get("params", []), variables[conn_idx])
+                except Unset:
+                    continue
+                try:
+                    cur = conns[conn_idx].execute(sql, params)
+                    rows = cur.fetchall() if cur.description is not None else []
+                    if "save" in step:
+                        variables[conn_idx][step["save"]] = rows[0][0] if rows else None
                 except sqlite3.OperationalError as exc:
-                    msg = str(exc).lower()
-                    if "locked" in msg or "busy" in msg:
+                    if exc.sqlite_errorcode == 517:  # SQLITE_BUSY_SNAPSHOT
+                        return EvalResult("stale_snapshot", detail=str(exc))
+                    if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
                         return EvalResult("lock_wait", detail=str(exc))
-                    return EvalResult("tx_failed", detail=str(exc))
+                    raise
                 except sqlite3.Error as exc:
                     return EvalResult("tx_failed", detail=str(exc))
             if any(c.in_transaction for c in conns):
@@ -271,17 +301,20 @@ def enumerate_stock(scenario: dict) -> dict:
         "failing": 0,
         "lock_waits": 0,
         "tx_failed": 0,
-        "stale_like": 0,
+        "stale_snapshots": 0,
     }
+    template_db = template_bytes(scenario)
     for actions in all_interleavings(n0, n1):
         stats["total"] += 1
-        res = execute_schedule(scenario, actions)
+        res = execute_schedule(scenario, actions, template_db)
         if res.outcome == "completed":
             stats["completed"] += 1
             if res.violations:
                 stats["failing"] += 1
         elif res.outcome == "lock_wait":
             stats["lock_waits"] += 1
+        elif res.outcome == "stale_snapshot":
+            stats["stale_snapshots"] += 1
         else:
             stats["tx_failed"] += 1
     return stats
@@ -318,6 +351,12 @@ class StockReproTest(unittest.TestCase):
             "failing": 12,
             "lock_waits": 0,
         },
+        "lost_update.toml": {
+            "invariant": "balance_matches_deposits",
+            "total": 20,
+            "failing": 12,
+            "lock_waits": 0,
+        },
     }
 
     FIXED = {
@@ -325,6 +364,7 @@ class StockReproTest(unittest.TestCase):
         "oversell_fixed.toml": {"invariant": "stock_non_negative", "total": 252, "lock_waits": 250},
         "ledger_fixed.toml": {"invariant": "no_negative_balance", "total": 252, "lock_waits": 250},
         "job_queue_fixed.toml": {"invariant": "no_duplicate_claim", "total": 252, "lock_waits": 250},
+        "lost_update_fixed.toml": {"invariant": "balance_matches_deposits", "total": 252, "lock_waits": 250},
     }
 
     def test_buggy_interleaved_schedule_fails_on_stock_sqlite(self):
@@ -410,9 +450,7 @@ class StockReproTest(unittest.TestCase):
         # after the first commits. Either way no invariant is violated.
         concurrent = [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (0, 3), (1, 2), (1, 3)]
         res = execute_schedule(scenario, concurrent)
-        self.assertIn(res.outcome, ("lock_wait", "completed"), msg=res)
-        if res.outcome == "completed":
-            self.assertEqual(res.violations, [])
+        self.assertEqual(res.outcome, "stale_snapshot", msg=res)
         # Enumerate and confirm no completed schedule ever violates the invariant.
         stats = enumerate_stock(scenario)
         self.assertEqual(stats["total"], 70)

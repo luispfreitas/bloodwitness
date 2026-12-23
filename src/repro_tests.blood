@@ -20,12 +20,14 @@ priv fn booking_scenario() -> model.Scenario {
                         sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
                         when: .None,
                         save: .Some("existing"),
+                        params: .None,
                     },
                     model.Step {
                         id: "insert",
                         sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
-                        when: .Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+                        when: .Some(model.When { var: "existing", op: "eq", value: .Int { v: 0i64 } }),
                         save: .None,
+                        params: .None,
                     },
                 ],
             },
@@ -43,6 +45,7 @@ priv fn booking_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -57,20 +60,22 @@ priv fn booking_fixed_scenario() -> model.Scenario {
             model.Template {
                 name: "book",
                 steps: [
-                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None },
+                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None, params: .None },
                     model.Step {
                         id: "check",
                         sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
                         when: .None,
                         save: .Some("existing"),
+                        params: .None,
                     },
                     model.Step {
                         id: "insert",
                         sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
-                        when: .Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+                        when: .Some(model.When { var: "existing", op: "eq", value: .Int { v: 0i64 } }),
                         save: .None,
+                        params: .None,
                     },
-                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None },
+                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None, params: .None },
                 ],
             },
         ],
@@ -87,6 +92,7 @@ priv fn booking_fixed_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -106,6 +112,7 @@ priv fn escaping_scenario() -> model.Scenario {
                         sql: "INSERT INTO items(k, s) VALUES (?, ?); -- \"\"\" \\ café\n",
                         when: .None,
                         save: .None,
+                        params: .None,
                     },
                 ],
             },
@@ -149,6 +156,7 @@ priv fn escaping_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -163,14 +171,14 @@ priv fn error_scenario() -> model.Scenario {
             model.Template {
                 name: "noop",
                 steps: [
-                    model.Step { id: "select", sql: "SELECT 1", when: .None, save: .None },
+                    model.Step { id: "select", sql: "SELECT 1", when: .None, save: .None, params: .None },
                 ],
             },
             model.Template {
                 name: "dup",
                 steps: [
-                    model.Step { id: "select", sql: "SELECT 1", when: .None, save: .None },
-                    model.Step { id: "insert", sql: "INSERT INTO t(k) VALUES (?)", when: .None, save: .None },
+                    model.Step { id: "select", sql: "SELECT 1", when: .None, save: .None, params: .None },
+                    model.Step { id: "insert", sql: "INSERT INTO t(k) VALUES (?)", when: .None, save: .None, params: .None },
                 ],
             },
         ],
@@ -187,6 +195,7 @@ priv fn error_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 10u64, max_depth: 4u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -421,4 +430,19 @@ test "stock_verify enforces exit code, marker id and sqlite version parsing" {
         }
         assert write_msg.contains("cannot write")
     }
+}
+
+test "repro reads saved values itself and applies foreign_keys" {
+    let s = booking_scenario()
+    let plan: Vec<model.Action> = [act(0, 0), act(0, 1)]
+    s.connection.foreign_keys = true
+    s.templates[0].steps[1].sql = "INSERT INTO bookings(room, day, who) VALUES (?, 5, ?)"
+    s.templates[0].steps[1].params = .Some([.Var { name: "existing" }, .Param { index: 0u64 }])
+    let src = emit_python(s, plan, ["no_double_booking"])
+    assert src.contains("FOREIGN_KEYS = True\n")
+    assert src.contains("[{\"saved\": \"existing\"}, \"alice\"]")
+    assert src.contains("SAVES = {0: \"existing\"}\n")
+    assert src.contains("STALE_ABORT_AT = None\n")
+    let stale = emit_python(s, plan, [model.STALE_FINDING_ID.clone()])
+    assert stale.contains("STALE_ABORT_AT = 1\n")
 }

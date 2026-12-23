@@ -12,12 +12,14 @@ priv fn booking_steps() -> Vec<model.Step> {
         sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
         when: Option.None,
         save: Option.Some("existing"),
+        params: .None,
     })
     steps.push(model.Step {
         id: "insert",
         sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
-        when: Option.Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+        when: Option.Some(model.When { var: "existing", op: "eq", value: .Int { v: 0i64 } }),
         save: Option.None,
+        params: .None,
     })
     steps
 }
@@ -58,6 +60,7 @@ priv fn booking_scenario() -> model.Scenario {
         instances,
         invariants,
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -70,24 +73,28 @@ priv fn booking_fixed_scenario() -> model.Scenario {
         sql: "BEGIN IMMEDIATE",
         when: Option.None,
         save: Option.None,
+        params: .None,
     })
     steps.push(model.Step {
         id: "check",
         sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
         when: Option.None,
         save: Option.Some("existing"),
+        params: .None,
     })
     steps.push(model.Step {
         id: "insert",
         sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
-        when: Option.Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+        when: Option.Some(model.When { var: "existing", op: "eq", value: .Int { v: 0i64 } }),
         save: Option.None,
+        params: .None,
     })
     steps.push(model.Step {
         id: "commit",
         sql: "COMMIT",
         when: Option.None,
         save: Option.None,
+        params: .None,
     })
     let templates: Vec<model.Template> = []
     templates.push(model.Template { name: "book", steps })
@@ -110,6 +117,7 @@ priv fn booking_fixed_scenario() -> model.Scenario {
         instances,
         invariants,
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -126,6 +134,7 @@ priv fn serial_failing_scenario() -> model.Scenario {
         sql: "INSERT INTO log(v) VALUES (1)",
         when: Option.None,
         save: Option.None,
+        params: .None,
     })
     let templates: Vec<model.Template> = []
     templates.push(model.Template { name: "ins", steps })
@@ -150,6 +159,7 @@ priv fn serial_failing_scenario() -> model.Scenario {
         instances,
         invariants,
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -161,6 +171,7 @@ priv fn open_tx_scenario() -> model.Scenario {
         sql: "BEGIN",
         when: Option.None,
         save: Option.None,
+        params: .None,
     })
     let templates: Vec<model.Template> = []
     templates.push(model.Template { name: "tx", steps })
@@ -185,6 +196,7 @@ priv fn open_tx_scenario() -> model.Scenario {
         instances,
         invariants,
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -197,6 +209,7 @@ priv fn distinct_template_scenario() -> model.Scenario {
         sql: "INSERT INTO log(v) VALUES (1)",
         when: Option.None,
         save: Option.None,
+        params: .None,
     })
     let steps_two: Vec<model.Step> = []
     steps_two.push(model.Step {
@@ -204,6 +217,7 @@ priv fn distinct_template_scenario() -> model.Scenario {
         sql: "INSERT INTO log(v) VALUES (2)",
         when: Option.None,
         save: Option.None,
+        params: .None,
     })
     let templates: Vec<model.Template> = []
     templates.push(model.Template { name: "one", steps: steps_one })
@@ -229,6 +243,7 @@ priv fn distinct_template_scenario() -> model.Scenario {
         instances,
         invariants,
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -361,5 +376,84 @@ test "single-instance serial oracle exercises instance 1's own template and para
         assert report.serial_failures[2u64].order == "serial:T2->T1"
         assert report.schedules_explored == 0u64
         assert report.finding is .None
+    }
+}
+
+priv fn plain_step(sql: str, save: Option<str>, params: Option<Vec<model.Binding>>) -> model.Step {
+    model.Step { id: "s", sql: sql.clone(), when: .None, save: save.clone(), params: params.clone() }
+}
+
+/// Two copies of `steps` over an account and its deposits; the balance must match them.
+priv fn deposit_scenario(steps: Vec<model.Step>) -> model.Scenario {
+    let s: model.Scenario = booking_scenario()
+    s.schema_sql = "CREATE TABLE a(bal INTEGER); CREATE TABLE d(amt INTEGER);"
+    s.data_sql = "INSERT INTO a VALUES (100);"
+    s.templates[0].steps = steps.clone()
+    s.invariants = [
+        model.Invariant {
+            id: "balance_matches",
+            sql: "SELECT (SELECT bal FROM a) - (SELECT coalesce(sum(amt), 0) FROM d)",
+            kind: model.InvariantKind.Scalar { expected: .Int { v: 100i64 } },
+            description: "",
+        },
+    ]
+    s
+}
+
+test "shrinking keeps the race instead of reducing it to half a transaction" {
+    provide { std.sys.MemFs } {
+        let s = deposit_scenario([
+            plain_step("SELECT bal FROM a", .Some("b"), .None),
+            plain_step("UPDATE a SET bal = ? + 10", .None, .Some([.Var { name: "b" }])),
+            plain_step("INSERT INTO d VALUES (10)", .None, .None),
+        ])
+        let report: model.CheckReport = run_check(s, Option.None)?
+        assert report.failing_schedules == 12u64
+        assert report.completed_schedules == 20u64
+        let .Some(f) = report.finding else { assert false; return }
+        // Dropping any step breaks the invariant serially too, so every step stays.
+        assert f.final_actions == 6u64
+        assert f.shrink_replays == 6u64
+    }
+}
+
+test "shrinking past an explicit transaction rejects invalid candidates instead of failing" {
+    provide { std.sys.MemFs } {
+        let s = deposit_scenario([
+            plain_step("SELECT bal FROM a", .Some("b"), .None),
+            plain_step("BEGIN IMMEDIATE", .None, .None),
+            plain_step("UPDATE a SET bal = ? + 10", .None, .Some([.Var { name: "b" }])),
+            plain_step("INSERT INTO d VALUES (10)", .None, .None),
+            plain_step("COMMIT", .None, .None),
+        ])
+        let report: model.CheckReport = run_check(s, Option.None)?
+        let .Some(f) = report.finding else { assert false; return }
+        assert f.invariant_id == "balance_matches"
+        assert f.final_actions == 10u64
+    }
+}
+
+test "stale-snapshot aborts become a finding only when the scenario says fail" {
+    provide { std.sys.MemFs } {
+        let s = deposit_scenario([
+            plain_step("BEGIN", .None, .None),
+            plain_step("SELECT bal FROM a", .None, .None),
+            plain_step("UPDATE a SET bal = bal + 10", .None, .None),
+            plain_step("INSERT INTO d VALUES (10)", .None, .None),
+            plain_step("COMMIT", .None, .None),
+        ])
+        for policy in [model.StalePolicy.Report, model.StalePolicy.Retry] {
+            s.connection.on_stale_snapshot = policy
+            let quiet: model.CheckReport = run_check(s, Option.None)?
+            assert quiet.stale_snapshots > 0u64
+            assert quiet.finding is .None
+        }
+        s.connection.on_stale_snapshot = .Fail
+        let report: model.CheckReport = run_check(s, Option.None)?
+        assert report.failing_schedules == 0u64
+        let .Some(f) = report.finding else { assert false; return }
+        assert f.invariant_id == model.STALE_FINDING_ID
+        assert f.trace.len() == f.plan.len()
+        assert f.trace[f.trace.len() - 1u64].status == "stale_snapshot"
     }
 }

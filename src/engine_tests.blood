@@ -21,7 +21,7 @@ priv fn scenario_with_sql(schema_sql: str, data_sql: str, step_sql: str) -> mode
             model.Template {
                 name: "tx",
                 steps: [
-                    model.Step { id: "s0", sql: step_sql.clone(), when: .None, save: .None },
+                    model.Step { id: "s0", sql: step_sql.clone(), when: .None, save: .None, params: .None },
                 ],
             },
         ],
@@ -38,6 +38,7 @@ priv fn scenario_with_sql(schema_sql: str, data_sql: str, step_sql: str) -> mode
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -57,12 +58,14 @@ priv fn booking_scenario_seed(seed_day: i64) -> model.Scenario {
                         sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
                         when: .None,
                         save: .Some("existing"),
+                        params: .None,
                     },
                     model.Step {
                         id: "insert",
                         sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
-                        when: .Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+                        when: .Some(model.When { var: "existing", op: "eq", value: .Int { v: 0i64 } }),
                         save: .None,
+                        params: .None,
                     },
                 ],
             },
@@ -80,6 +83,7 @@ priv fn booking_scenario_seed(seed_day: i64) -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -103,12 +107,14 @@ priv fn guarded_scenario() -> model.Scenario {
                         sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
                         when: .None,
                         save: .Some("existing"),
+                        params: .None,
                     },
                     model.Step {
                         id: "insert",
                         sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
-                        when: .Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+                        when: .Some(model.When { var: "existing", op: "eq", value: .Int { v: 0i64 } }),
                         save: .None,
+                        params: .None,
                     },
                 ],
             },
@@ -126,6 +132,7 @@ priv fn guarded_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -140,9 +147,9 @@ priv fn lock_scenario() -> model.Scenario {
             model.Template {
                 name: "tx",
                 steps: [
-                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None },
-                    model.Step { id: "write", sql: "UPDATE t SET v = 5 WHERE k = 1", when: .None, save: .None },
-                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None },
+                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None, params: .None },
+                    model.Step { id: "write", sql: "UPDATE t SET v = 5 WHERE k = 1", when: .None, save: .None, params: .None },
+                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None, params: .None },
                 ],
             },
         ],
@@ -159,6 +166,7 @@ priv fn lock_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -173,17 +181,17 @@ priv fn stale_scenario() -> model.Scenario {
             model.Template {
                 name: "deferred",
                 steps: [
-                    model.Step { id: "begin", sql: "BEGIN DEFERRED", when: .None, save: .None },
-                    model.Step { id: "read", sql: "SELECT v FROM t WHERE k = 1", when: .None, save: .Some("v") },
-                    model.Step { id: "write", sql: "UPDATE t SET v = ? WHERE k = 1", when: .None, save: .None },
+                    model.Step { id: "begin", sql: "BEGIN DEFERRED", when: .None, save: .None, params: .None },
+                    model.Step { id: "read", sql: "SELECT v FROM t WHERE k = 1", when: .None, save: .Some("v"), params: .None },
+                    model.Step { id: "write", sql: "UPDATE t SET v = ? WHERE k = 1", when: .None, save: .None, params: .None },
                 ],
             },
             model.Template {
                 name: "immediate",
                 steps: [
-                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None },
-                    model.Step { id: "write", sql: "UPDATE t SET v = 5 WHERE k = 1", when: .None, save: .None },
-                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None },
+                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None, params: .None },
+                    model.Step { id: "write", sql: "UPDATE t SET v = 5 WHERE k = 1", when: .None, save: .None, params: .None },
+                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None, params: .None },
                 ],
             },
         ],
@@ -200,6 +208,7 @@ priv fn stale_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -214,9 +223,9 @@ priv fn constraint_scenario() -> model.Scenario {
             model.Template {
                 name: "ins",
                 steps: [
-                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None },
-                    model.Step { id: "insert", sql: "INSERT INTO t(id) VALUES (?)", when: .None, save: .None },
-                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None },
+                    model.Step { id: "begin", sql: "BEGIN IMMEDIATE", when: .None, save: .None, params: .None },
+                    model.Step { id: "insert", sql: "INSERT INTO t(id) VALUES (?)", when: .None, save: .None, params: .None },
+                    model.Step { id: "commit", sql: "COMMIT", when: .None, save: .None, params: .None },
                 ],
             },
         ],
@@ -233,6 +242,7 @@ priv fn constraint_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -247,7 +257,7 @@ priv fn invariants_scenario() -> model.Scenario {
             model.Template {
                 name: "noop",
                 steps: [
-                    model.Step { id: "noop", sql: "SELECT 1", when: .None, save: .None },
+                    model.Step { id: "noop", sql: "SELECT 1", when: .None, save: .None, params: .None },
                 ],
             },
         ],
@@ -294,6 +304,7 @@ priv fn invariants_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -313,18 +324,21 @@ priv fn params_scenario() -> model.Scenario {
                         sql: "INSERT INTO notes(a, b, c) VALUES (?, ?, ?)",
                         when: .None,
                         save: .None,
+                        params: .None,
                     },
                     model.Step {
                         id: "literal",
                         sql: "INSERT INTO notes(a, b, c) VALUES ('?', 11, '?')",
                         when: .None,
                         save: .None,
+                        params: .None,
                     },
                     model.Step {
                         id: "count_b",
                         sql: "SELECT count(*) FROM notes WHERE a = ?",
                         when: .None,
                         save: .Some("n"),
+                        params: .None,
                     },
                 ],
             },
@@ -336,6 +350,7 @@ priv fn params_scenario() -> model.Scenario {
                         sql: "INSERT INTO notes(a, b, c) VALUES (?, ?, ?)",
                         when: .None,
                         save: .None,
+                        params: .None,
                     },
                 ],
             },
@@ -388,6 +403,7 @@ priv fn params_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 100u64, max_depth: 8u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -492,7 +508,7 @@ test "guard: skipped insert when saved variable is nonzero, and undefined guard 
             "",
             "INSERT INTO t VALUES (1)",
         )
-        s2.templates[0].steps[0].when = .Some(model.When { var: "never", op: "eq", value: 0i64 })
+        s2.templates[0].steps[0].when = .Some(model.When { var: "never", op: "eq", value: .Int { v: 0i64 } })
         let tpl2 = create_template(s2)?
         let outcome2 = evaluate_plan(s2, tpl2, [act(0, 0)], 1u64)?
         match outcome2 {
@@ -672,5 +688,146 @@ test "empty schema/data and repeated template creation work in one Fs" {
         let first = create_template(b)?
         let second = create_template(b)?
         assert first.len() > 100u64 && second.len() > 100u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot timing, saved values, and connection settings
+// ---------------------------------------------------------------------------
+
+/// Reader/writer pair: the reader's steps are given, the writer runs one autocommit UPDATE.
+priv fn reader_scenario(steps: Vec<model.Step>) -> model.Scenario {
+    let s: model.Scenario = scenario_with_sql(
+        "CREATE TABLE t(v INTEGER); CREATE TABLE seen(v);",
+        "INSERT INTO t VALUES (0);",
+        "UPDATE t SET v = 1",
+    )
+    s.templates.push(model.Template { name: "reader", steps: steps.clone() })
+    s.instances = [
+        model.Instance { name: "R", template: "reader", params: [] },
+        model.Instance { name: "W", template: s.templates[0].name.clone(), params: [] },
+    ]
+    s.invariants = [
+        model.Invariant {
+            id: "seen",
+            sql: "SELECT v FROM seen",
+            kind: model.InvariantKind.Scalar { expected: .Int { v: 1i64 } },
+            description: "",
+        },
+    ]
+    s
+}
+
+priv fn step(sql: str, save: Option<str>, params: Option<Vec<model.Binding>>) -> model.Step {
+    model.Step { id: "s", sql: sql.clone(), when: .None, save: save.clone(), params: params.clone() }
+}
+
+test "a deferred transaction takes its snapshot at the first read, not at BEGIN" {
+    provide { std.sys.MemFs } {
+        let s = reader_scenario([
+            step("BEGIN DEFERRED", .None, .None),
+            step("SELECT datetime('now')", .None, .None),
+            step("SELECT v FROM t", .Some("v"), .None),
+            step("INSERT INTO seen VALUES (?)", .None, .Some([.Var { name: "v" }])),
+            step("COMMIT", .None, .None),
+        ])
+        let tpl = create_template(s)?
+        // The writer commits after BEGIN and after a query that reads no table: SQLite
+        // shows its value to the reader and the reader can still write.
+        let fresh = evaluate_plan(s, tpl, [act(0, 0), act(0, 1), act(1, 0), act(0, 2), act(0, 3), act(0, 4)], 0u64)?
+        assert fresh is .Completed { violations, .. } && violations.len() == 0u64
+        // Committing after the first read makes the snapshot stale.
+        let stale = evaluate_plan(s, tpl, [act(0, 0), act(0, 1), act(0, 2), act(1, 0), act(0, 3), act(0, 4)], 1u64)?
+        assert stale is .StaleSnapshot { conn, step: at, .. } && conn == 0u64 && at == 3u64
+    }
+}
+
+test "BEGIN held back at the end of a plan still counts as an open transaction" {
+    provide { std.sys.MemFs } {
+        let s = reader_scenario([step("BEGIN", .None, .None), step("COMMIT", .None, .None)])
+        let tpl = create_template(s)?
+        let open = evaluate_plan(s, tpl, [act(0, 0)], 0u64)?
+        assert open is .TxFailed { reason, .. } && reason.contains("uncommitted transaction")
+        let closed = evaluate_plan(s, tpl, [act(0, 0), act(0, 1)], 1u64)?
+        assert closed is .Completed { .. }
+    }
+}
+
+test "saved text and NULL can be bound and guarded, REAL is rejected" {
+    provide { std.sys.MemFs } {
+        let bind: Option<Vec<model.Binding>> = .Some([.Var { name: "x" }])
+        let s = reader_scenario([
+            step("SELECT 'abc'", .Some("x"), .None),
+            step("INSERT INTO seen VALUES (?)", .None, bind),
+        ])
+        s.invariants[0].kind = .Scalar { expected: .Str { v: "abc" } }
+        let tpl = create_template(s)?
+        let text = evaluate_plan(s, tpl, [act(0, 0), act(0, 1)], 0u64)?
+        assert text is .Completed { violations, .. } && violations.len() == 0u64
+
+        // A step whose variable was never saved is skipped, so nothing is inserted.
+        let unset = evaluate_plan(s, tpl, [act(0, 1)], 1u64)?
+        assert unset is .Completed { trace, .. } && trace[0].status == "skipped"
+
+        // No row saves NULL: is_null passes, comparisons do not.
+        s.templates[1].steps[0].sql = "SELECT v FROM t WHERE v = 99"
+        s.templates[1].steps[1].when = .Some(model.When { var: "x", op: "is_null", value: .Null })
+        s.invariants[0].kind = .Scalar { expected: .Null }
+        let null_row = evaluate_plan(s, tpl, [act(0, 0), act(0, 1)], 2u64)?
+        assert null_row is .Completed { violations: v2, trace: t2 } && v2.len() == 0u64 && t2[1].status == "ok"
+        s.templates[1].steps[1].when = .Some(model.When { var: "x", op: "ne", value: .Int { v: 1i64 } })
+        let compared = evaluate_plan(s, tpl, [act(0, 0), act(0, 1)], 3u64)?
+        assert compared is .Completed { trace: t3, .. } && t3[1].status == "skipped"
+
+        s.templates[1].steps[0].sql = "SELECT 1.5"
+        let message: str = try {
+            let _ = evaluate_plan(s, tpl, [act(0, 0)], 4u64)?
+            ""
+        } catch { model.Error.Message { msg } => msg.clone() }
+        assert message.contains("requires an integer, text, or NULL")
+    }
+}
+
+test "foreign_keys applies to the instance connections" {
+    provide { std.sys.MemFs } {
+        let s = scenario_with_sql(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(pid INTEGER REFERENCES p(id));",
+            "",
+            "INSERT INTO c VALUES (1)",
+        )
+        let tpl = create_template(s)?
+        assert evaluate_plan(s, tpl, [act(0, 0)], 0u64)? is .Completed { .. }
+        s.connection.foreign_keys = true
+        assert evaluate_plan(s, tpl, [act(0, 0)], 1u64)? is .TxFailed { .. }
+    }
+}
+
+test "savepoints and PRAGMA inside a transaction are rejected with the rewrite" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(Vec<str>, str)> = [
+            (["SAVEPOINT s"], "use BEGIN and COMMIT"),
+            (["BEGIN", "savepoint s"], "leave out SAVEPOINT and RELEASE"),
+            (["BEGIN", "ROLLBACK TO s"], "ROLLBACK TO are not supported"),
+            (["BEGIN", "PRAGMA user_version"], "run it before BEGIN"),
+        ]
+        for (sqls, hint) in cases {
+            let steps: Vec<model.Step> = []
+            let plan: Vec<model.Action> = []
+            for i in 0..sqls.len() {
+                steps.push(step(sqls[i], .None, .None))
+                plan.push(act(0, i))
+            }
+            let s = reader_scenario(steps)
+            let tpl = create_template(s)?
+            let message: str = try {
+                let _ = evaluate_plan(s, tpl, plan, 0u64)?
+                ""
+            } catch { model.Error.Message { msg } => msg.clone() }
+            assert message.contains(hint)
+        }
+        // Outside a transaction a PRAGMA is an ordinary step.
+        let s = reader_scenario([step("PRAGMA user_version", .None, .None), step("BEGIN", .None, .None), step("COMMIT", .None, .None)])
+        let tpl = create_template(s)?
+        assert evaluate_plan(s, tpl, [act(0, 0), act(0, 1), act(0, 2)], 0u64)? is .Completed { .. }
     }
 }

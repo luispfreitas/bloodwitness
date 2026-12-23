@@ -2,6 +2,7 @@ namespace explore
 
 priv const MAX_SCHEDULES_CAP: u64 = 100_000u64
 priv const MAX_TOTAL_STEPS: u64 = 24u64
+priv const STALE_DESCRIPTION: str = "A transaction read, another connection committed, and the transaction's write then failed with SQLITE_BUSY_SNAPSHOT (\"database is locked\"). busy_timeout does not help: start the transaction with BEGIN IMMEDIATE, or roll back and retry it from BEGIN."
 
 /// Resolve the schedule cap: a positive override wins, otherwise the scenario limit;
 /// either way the result is capped at 100000. A zero override or zero limit is rejected.
@@ -136,6 +137,96 @@ priv fn shrink_accept(
     }
 }
 
+/// The synthetic violation that describes a stale-snapshot abort of `step` on `conn`.
+pub fn stale_violation(trace: Vec<model.TraceEvent>) -> model.InvariantViolation {
+    let sql: str = if trace.len() > 0u64 { trace[trace.len() - 1u64].sql.clone() } else { "" }
+    model.InvariantViolation {
+        id: model.STALE_FINDING_ID.clone(),
+        description: STALE_DESCRIPTION.clone(),
+        sql,
+        got: "SQLITE_BUSY_SNAPSHOT",
+        expected: "ok",
+    }
+}
+
+/// Accept a shrink replay that still aborts the same step, as its last action.
+priv fn shrink_accept_stale(move outcome: model.EvalOutcome, abort: model.Action, len: u64) -> Option<Vec<model.TraceEvent>> {
+    match move outcome {
+        .StaleSnapshot { conn, step, trace } => {
+            if conn == abort.conn && step == abort.step && trace.len() == len {
+                Option.Some(trace)
+            } else {
+                Option.None
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+/// Evaluate a shrink candidate. Dropping a step can leave SQL that no longer runs, such as
+/// COMMIT without its BEGIN; that candidate is rejected instead of failing the check.
+priv fn eval_candidate(
+    s: model.Scenario,
+    template: Vec<u8>,
+    plan: Vec<model.Action>,
+    mut next_run_id: u64,
+) -> Option<model.EvalOutcome> needs { std.sys.Fs } {
+    try {
+        let outcome: model.EvalOutcome = eval_plan(s, template, plan, mut next_run_id)?
+        Option.Some(outcome)
+    } catch {
+        model.Error.Message { .. } => Option.None,
+    }
+}
+
+priv fn actions_of(plan: Vec<model.Action>, conn: u64) -> Vec<model.Action> {
+    let out: Vec<model.Action> = Vec.new()
+    for a in plan {
+        if a.conn == conn { out.push(a) }
+    }
+    out
+}
+
+priv fn concat(a: Vec<model.Action>, b: Vec<model.Action>) -> Vec<model.Action> {
+    let out: Vec<model.Action> = a.clone()
+    for x in b { out.push(x) }
+    out
+}
+
+/// The serial oracle for a shrunk plan: the remaining steps must hold every invariant when
+/// each instance runs alone and in both serial orders. Without this, shrinking could reduce
+/// a race to half a transaction that is wrong with no concurrency at all.
+priv fn serially_clean(
+    s: model.Scenario,
+    template: Vec<u8>,
+    plan: Vec<model.Action>,
+    mut next_run_id: u64,
+) -> bool needs { std.sys.Fs } {
+    let first: Vec<model.Action> = actions_of(plan, 0u64)
+    let second: Vec<model.Action> = actions_of(plan, 1u64)
+    if first.len() == 0u64 || second.len() == 0u64 { return false }
+    let serial_plans: Vec<Vec<model.Action>> = [first.clone(), second.clone(), concat(first, second), concat(second, first)]
+    for serial in serial_plans {
+        let clean: bool = match eval_candidate(s, template, serial, mut next_run_id) {
+            .Some(outcome) => match outcome {
+                .Completed { violations, .. } => violations.len() == 0u64,
+                _ => false,
+            },
+            .None => false,
+        }
+        if !clean { return false }
+    }
+    true
+}
+
+priv fn without_action(plan: Vec<model.Action>, skip: u64) -> Vec<model.Action> {
+    let out: Vec<model.Action> = Vec.with_capacity<model.Action>(plan.len())
+    for k in 0..plan.len() {
+        if k != skip { out.push(plan[k]) }
+    }
+    out
+}
+
 priv fn invariant_description(s: model.Scenario, id: str, fallback: str) -> str {
     for inv in s.invariants {
         if inv.id == id {
@@ -205,6 +296,9 @@ pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> mode
     // are evaluated, so both per-instance step streams are consumed exactly once.
     // Masks are visited in ascending numeric order for deterministic search.
     let explored: u64 = 0u64
+    let completed: u64 = 0u64
+    let stale_plan: Vec<model.Action> = []
+    let stale_trace: Vec<model.TraceEvent> = []
     let lock_waits: u64 = 0u64
     let stale_snapshots: u64 = 0u64
     let tx_failures: u64 = 0u64
@@ -233,6 +327,7 @@ pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> mode
             explored += 1u64
             match move outcome {
                 .Completed { violations, trace } => {
+                    completed += 1u64
                     if violations.len() > 0u64 {
                         failing_schedules += 1u64
                         if !have_best {
@@ -244,7 +339,14 @@ pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> mode
                     }
                 }
                 .LockWait { .. } => { lock_waits += 1u64 }
-                .StaleSnapshot { .. } => { stale_snapshots += 1u64 }
+                .StaleSnapshot { trace, .. } => {
+                    stale_snapshots += 1u64
+                    if stale_plan.len() == 0u64 {
+                        // Nothing after the aborting step ran, so it is not part of the plan.
+                        for k in 0..trace.len() { stale_plan.push(plan[k]) }
+                        stale_trace = trace
+                    }
+                }
                 .TxFailed { .. } => { tx_failures += 1u64 }
             }
         }
@@ -262,21 +364,23 @@ pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> mode
         let description: str = invariant_description(s, target_id, fallback_description)
         let remove_at: u64 = 0u64
         while remove_at < best_plan.len() {
-            let candidate: Vec<model.Action> = Vec.with_capacity<model.Action>(best_plan.len() - 1u64)
-            for k in 0..best_plan.len() {
-                if k != remove_at {
-                    candidate.push(best_plan[k])
-                }
-            }
-            let outcome: model.EvalOutcome = eval_plan(s, template, candidate, mut next_run_id)?
+            let candidate: Vec<model.Action> = without_action(best_plan, remove_at)
+            let outcome: Option<model.EvalOutcome> = eval_candidate(s, template, candidate, mut next_run_id)
             shrink_replays += 1u64
-            let accepted = shrink_accept(move outcome, target_id)
+            let accepted: Option<(Vec<model.TraceEvent>, Vec<model.InvariantViolation>)> = match move outcome {
+                .Some(o) => shrink_accept(move o, target_id),
+                .None => Option.None,
+            }
             match move accepted {
                 .Some((trace, violations)) => {
-                    best_plan = candidate
-                    best_trace = trace
-                    best_violations = violations
-                    remove_at = 0u64
+                    if serially_clean(s, template, candidate, mut next_run_id) {
+                        best_plan = candidate
+                        best_trace = trace
+                        best_violations = violations
+                        remove_at = 0u64
+                    } else {
+                        remove_at += 1u64
+                    }
                 }
                 .None => {
                     remove_at += 1u64
@@ -296,6 +400,42 @@ pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> mode
             shrink_replays,
             replay_token: token,
         })
+    } else if s.connection.on_stale_snapshot is .Fail && stale_plan.len() > 0u64 {
+        let initial_actions: u64 = stale_plan.len()
+        let abort: model.Action = stale_plan[initial_actions - 1u64]
+        let remove_at: u64 = 0u64
+        while remove_at < stale_plan.len() {
+            let candidate: Vec<model.Action> = without_action(stale_plan, remove_at)
+            let outcome: Option<model.EvalOutcome> = eval_candidate(s, template, candidate, mut next_run_id)
+            shrink_replays += 1u64
+            let accepted: Option<Vec<model.TraceEvent>> = match move outcome {
+                .Some(o) => shrink_accept_stale(move o, abort, candidate.len()),
+                .None => Option.None,
+            }
+            match move accepted {
+                .Some(trace) => {
+                    stale_plan = candidate
+                    stale_trace = trace
+                    remove_at = 0u64
+                }
+                .None => {
+                    remove_at += 1u64
+                }
+            }
+        }
+        let token: str = repro.replay_token(stale_plan)
+        let violation: model.InvariantViolation = stale_violation(stale_trace)
+        finding = Option.Some(model.Finding {
+            invariant_id: violation.id.clone(),
+            description: violation.description.clone(),
+            final_actions: stale_plan.len(),
+            plan: stale_plan,
+            trace: stale_trace,
+            violations: [violation],
+            initial_actions,
+            shrink_replays,
+            replay_token: token,
+        })
     }
 
     model.CheckReport {
@@ -306,6 +446,7 @@ pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> mode
         depth: total,
         max_depth: s.limits.max_depth,
         bounded,
+        completed_schedules: completed,
         lock_waits,
         stale_snapshots,
         tx_failures,

@@ -10,7 +10,7 @@ priv enum StmtKind {
     BeginExclusive,
     Commit,
     Rollback,
-    OtherTx,
+    Savepoint,
     OtherWrite,
     Pragma,
 }
@@ -28,7 +28,9 @@ priv struct ConnState {
     priv in_tx: bool,
     priv has_read: bool,
     priv has_write: bool,
-    priv vars: Map<str, i64>,
+    /// A BEGIN DEFERRED that has not reached bsqlite yet; see `flush_begin`.
+    priv pending_begin: Option<str>,
+    priv vars: Map<str, model.ParamValue>,
 }
 
 priv struct World {
@@ -123,10 +125,10 @@ priv fn classify_sql(sql: str) -> StmtKind {
     if word_is(w, "COMMIT") || word_is(w, "END") { return .Commit }
     if word_is(w, "ROLLBACK") {
         let (w2, _) = read_sql_word(sql, p)
-        if word_is(w2, "TO") { return .OtherTx }
+        if word_is(w2, "TO") { return .Savepoint }
         return .Rollback
     }
-    if word_is(w, "SAVEPOINT") || word_is(w, "RELEASE") { return .OtherTx }
+    if word_is(w, "SAVEPOINT") || word_is(w, "RELEASE") { return .Savepoint }
     .OtherWrite
 }
 
@@ -146,6 +148,26 @@ priv fn skip_quoted(b: [u8], start: u64, quote: u8) -> u64 {
         }
     }
     i
+}
+
+/// True when a query names a table source. A query without FROM, such as
+/// `SELECT datetime('now')`, reads no table, so SQLite takes no read snapshot for it.
+priv fn has_from(sql: str) -> bool {
+    let b: [u8] = sql
+    let i: u64 = skip_sql_trivia(b, 0)
+    while i < b.len {
+        if b[i] == 39 || b[i] == 34 || b[i] == 96 {
+            i = skip_quoted(b, i, b[i])
+        } else if is_sql_ident_char(b[i]) {
+            let (word, end) = read_sql_word(sql, i)
+            if word_is(word, "FROM") { return true }
+            i = end
+        } else {
+            i += 1
+        }
+        i = skip_sql_trivia(b, i)
+    }
+    false
 }
 
 priv fn count_placeholders(sql: str) -> u64 {
@@ -206,6 +228,7 @@ priv fn new_conn_state() -> ConnState {
         in_tx: false,
         has_read: false,
         has_write: false,
+        pending_begin: .None,
         vars: Map.new(),
     }
 }
@@ -214,16 +237,26 @@ priv fn new_world() -> World {
     World { c0: new_conn_state(), c1: new_conn_state(), writer_conn: .None }
 }
 
-priv fn saved_lookup(world: World, conn: u64, name: str) -> Option<i64> {
+priv fn saved_lookup(world: World, conn: u64, name: str) -> Option<model.ParamValue> {
     if conn == 0 { world.c0.vars.lookup_str(name) } else { world.c1.vars.lookup_str(name) }
 }
 
-priv fn set_saved(mut world: World, conn: u64, name: str, value: i64) {
+priv fn set_saved(mut world: World, conn: u64, name: str, value: model.ParamValue) {
     if conn == 0 {
-        world.c0.vars.insert(name.clone(), value)
+        world.c0.vars.insert(name.clone(), value.clone())
     } else {
-        world.c1.vars.insert(name.clone(), value)
+        world.c1.vars.insert(name.clone(), value.clone())
     }
+}
+
+/// The value `save` stores: the first cell of the first row, or NULL when there is no row.
+/// Returns `.None` for cells that cannot be saved (REAL and BLOB).
+priv fn saved_value(rows: bsqlite.RowSet) -> Option<model.ParamValue> {
+    let .Some(cell) = rows.cell(0, 0) else { return .Some(.Null) }
+    if cell.is_null() { return .Some(.Null) }
+    if cell.as_i64() is .Some(n) { return .Some(.Int { v: n }) }
+    if cell.as_str() is .Some(s) { return .Some(.Str { v: s.clone() }) }
+    .None
 }
 
 priv fn mark_read(mut world: World, conn: u64) {
@@ -248,13 +281,24 @@ priv fn reset_tx_state(mut world: World, conn: u64, in_tx: bool) {
 
 priv fn guard_passes(world: World, conn: u64, when: model.When, inst_name: str, step: model.Step) -> bool fails { model.Error } {
     let .Some(saved) = saved_lookup(world, conn, when.var) else { return false }
-    if when.op == "eq" { return saved == when.value }
-    if when.op == "ne" { return saved != when.value }
-    if when.op == "lt" { return saved < when.value }
-    if when.op == "le" { return saved <= when.value }
-    if when.op == "gt" { return saved > when.value }
-    if when.op == "ge" { return saved >= when.value }
-    fail model.err("engine: instance $inst_name step ${step.id}: unknown guard op '${when.op}'")
+    let is_null: bool = saved is .Null
+    if when.op == "is_null" { return is_null }
+    if when.op == "not_null" { return !is_null }
+    // As in SQL, comparing NULL with anything is not true.
+    if is_null { return false }
+    if saved is .Int { v: got } && when.value is .Int { v: want } {
+        if when.op == "eq" { return got == want }
+        if when.op == "ne" { return got != want }
+        if when.op == "lt" { return got < want }
+        if when.op == "le" { return got <= want }
+        if when.op == "gt" { return got > want }
+        if when.op == "ge" { return got >= want }
+    }
+    if saved is .Str { v: got } && when.value is .Str { v: want } {
+        if when.op == "eq" { return got == want }
+        if when.op == "ne" { return got != want }
+    }
+    fail model.err("engine: instance $inst_name step ${step.id}: guard cannot compare saved '${when.var}' (${format_param(saved)}) with ${format_param(when.value)} using '${when.op}'")
 }
 
 priv fn param_to_owned(p: model.ParamValue) -> bsqlite.OwnedVal {
@@ -263,16 +307,37 @@ priv fn param_to_owned(p: model.ParamValue) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Null
 }
 
-priv fn build_params(inst: model.Instance, ph: u64, step: model.Step) -> Vec<bsqlite.OwnedVal> fails { model.Error } {
-    if ph == 0 { return [] }
-    if inst.params.len() < ph {
-        fail model.err("engine: instance ${inst.name} step ${step.id}: SQL has $ph placeholder(s) but instance has ${inst.params.len()} param(s)")
-    }
-    let out: Vec<bsqlite.OwnedVal> = []
-    for i in 0..ph {
-        out.push(param_to_owned(inst.params[i]))
+/// Where each placeholder of `step` gets its value, in order. Without explicit step
+/// params, the first k placeholders take the first k instance params.
+pub fn step_bindings(step: model.Step) -> Vec<model.Binding> {
+    if step.params is .Some(explicit) { return explicit.clone() }
+    let out: Vec<model.Binding> = []
+    for i in 0..count_placeholders(step.sql) {
+        out.push(.Param { index: i })
     }
     out
+}
+
+/// Resolve the bindings of `step`. `.Err(name)` names a variable that is not set yet, in
+/// which case the application could not have issued the statement.
+priv fn build_params(world: World, conn: u64, inst: model.Instance, step: model.Step) -> Result<Vec<bsqlite.OwnedVal>, str> fails { model.Error } {
+    let out: Vec<bsqlite.OwnedVal> = []
+    for binding in step_bindings(step) {
+        match binding {
+            .Literal { value } => out.push(param_to_owned(value)),
+            .Param { index } => {
+                if index >= inst.params.len() {
+                    fail model.err("engine: instance ${inst.name} step ${step.id}: SQL needs param $index but instance has ${inst.params.len()} param(s)")
+                }
+                out.push(param_to_owned(inst.params[index]))
+            }
+            .Var { name } => {
+                let .Some(value) = saved_lookup(world, conn, name) else { return .Err(name.clone()) }
+                out.push(param_to_owned(value))
+            }
+        }
+    }
+    .Ok(out)
 }
 
 priv fn format_param(p: model.ParamValue) -> str {
@@ -381,6 +446,21 @@ priv fn classify_sqlite_error(
     fail model.err("engine: instance ${inst.name} step ${step.id}: $text [SQL: ${sql_excerpt(step.sql, 160u64)}]")
 }
 
+priv fn conn_in_tx(world: World, conn: u64) -> bool {
+    if conn == 0 { world.c0.in_tx } else { world.c1.in_tx }
+}
+
+/// SQLite does nothing at BEGIN DEFERRED: the read snapshot is taken by the first statement
+/// after it. bsqlite 0.0.19 takes the snapshot at BEGIN, which makes transactions stale that
+/// are not stale on SQLite. So the engine holds the BEGIN back and runs it here, right
+/// before the connection's next statement.
+priv fn flush_begin(mut db: bsqlite.Database, mut world: World, conn: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pending: Option<str> = if conn == 0 { world.c0.pending_begin.clone() } else { world.c1.pending_begin.clone() }
+    let .Some(sql) = pending else { return }
+    if conn == 0 { world.c0.pending_begin = .None } else { world.c1.pending_begin = .None }
+    let _ = db.exec(sql)?
+}
+
 priv fn perform_action(
     mut db: bsqlite.Database,
     mut world: World,
@@ -400,8 +480,46 @@ priv fn perform_action(
         }
     }
     let kind = classify_sql(step.sql)
-    let ph = count_placeholders(step.sql)
-    let params = build_params(inst, ph, step)?
+    let params: Vec<bsqlite.OwnedVal> = match build_params(world, conn, inst, step)? {
+        .Ok(values) => values,
+        .Err(name) => return StepReport {
+            event: make_event(conn, step_idx, step, "skipped", "'$name' is not set"),
+            kind: .Skipped,
+            reason: "",
+        },
+    }
+    let ph: u64 = params.len()
+
+    // bsqlite 0.0.19 locks and takes snapshots differently from SQLite in these two cases, so
+    // the counts, and a clean result, would be wrong.
+    if kind is .Savepoint {
+        fail model.err("engine: instance ${inst.name} step ${step.id}: SAVEPOINT, RELEASE, and ROLLBACK TO are not supported. Inside BEGIN ... COMMIT, leave out SAVEPOINT and RELEASE (they do not change locking); otherwise use BEGIN and COMMIT")
+    }
+    if kind is .Pragma && conn_in_tx(world, conn) {
+        fail model.err("engine: instance ${inst.name} step ${step.id}: PRAGMA inside a transaction is not supported; run it before BEGIN")
+    }
+
+    if kind is .BeginDeferred && !conn_in_tx(world, conn) {
+        reset_tx_state(mut world, conn, true)
+        if conn == 0 {
+            world.c0.pending_begin = .Some(step.sql.clone())
+        } else {
+            world.c1.pending_begin = .Some(step.sql.clone())
+        }
+        return StepReport {
+            event: make_event(conn, step_idx, step, "ok", "ok"),
+            kind: .Ok,
+            reason: "",
+        }
+    }
+    let takes_snapshot: bool = !(kind is .Query) || has_from(step.sql)
+    let flushed: Result<(), bsqlite.Error> = try {
+        if takes_snapshot { flush_begin(mut db, mut world, conn)? }
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    if flushed is .Err(e) {
+        return classify_sqlite_error(mut db, mut world, conn, step_idx, inst, step, kind, e)?
+    }
 
     if kind is .Query {
         let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
@@ -415,21 +533,19 @@ priv fn perform_action(
         match res {
             .Ok(rows) => {
                 if step.save is .Some(save_name) {
-                    if rows.cell(0, 0) is .Some(cell) {
-                        if cell.as_i64() is .Some(n) {
-                            set_saved(mut world, conn, save_name, n)
-                            mark_read(mut world, conn)
-                            return StepReport {
-                                event: make_event(conn, step_idx, step, "ok", "$n"),
-                                kind: .Ok,
-                                reason: "",
-                            }
+                    if saved_value(rows) is .Some(value) {
+                        set_saved(mut world, conn, save_name, value)
+                        if takes_snapshot { mark_read(mut world, conn) }
+                        return StepReport {
+                            event: make_event(conn, step_idx, step, "ok", format_param(value)),
+                            kind: .Ok,
+                            reason: "",
                         }
                     }
-                    fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' requires an integer first cell of the first row")
+                    fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' requires an integer, text, or NULL first cell of the first row")
                 }
                 let count = rows.len()
-                mark_read(mut world, conn)
+                if takes_snapshot { mark_read(mut world, conn) }
                 return StepReport {
                     event: make_event(conn, step_idx, step, "ok", "rows=$count"),
                     kind: .Ok,
@@ -543,12 +659,17 @@ priv fn exec_template_stage(mut db: bsqlite.Database, sql: str, stage: str) -> (
     let _ = outcome
 }
 
+priv fn foreign_keys_pragma(s: model.Scenario) -> str {
+    if s.connection.foreign_keys { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" }
+}
+
 priv fn build_template_db(s: model.Scenario) -> () needs { std.sys.Fs } fails { model.Error } {
     let db = try {
         bsqlite.Database.open_writer("/bw-template.db", "/")?
     } catch { e => fail model.err("engine: template open failed: ${bsqlite.error_text(e)}") }
     defer bsqlite.Database.close(move db)
     exec_template_stage(mut db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;", "setup")?
+    exec_template_stage(mut db, foreign_keys_pragma(s), "setup")?
     if s.schema_sql.len() != 0 {
         exec_template_stage(mut db, s.schema_sql, "schema")?
     }
@@ -567,6 +688,14 @@ priv fn find_template_index(s: model.Scenario, name: str) -> Option<u64> {
     .None
 }
 
+/// Apply the scenario's per-connection settings to a freshly opened writer.
+priv fn configure_writer(mut db: bsqlite.Database, s: model.Scenario) needs { std.sys.Fs } fails { model.Error } {
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(0))
+    let _ = try {
+        db.exec(foreign_keys_pragma(s))?
+    } catch { e => fail model.err("engine: connection setup failed: ${bsqlite.error_text(e)}") }
+}
+
 priv fn run_writers(s: model.Scenario, path: str, plan: Vec<model.Action>) -> PlanRun needs { std.sys.Fs } fails { model.Error } {
     let db0 = try {
         bsqlite.Database.open_writer(path, "/")?
@@ -576,8 +705,8 @@ priv fn run_writers(s: model.Scenario, path: str, plan: Vec<model.Action>) -> Pl
         bsqlite.Database.open_writer(path, "/")?
     } catch { e => fail model.err("engine: open writer 1 for $path failed: ${bsqlite.error_text(e)}") }
     defer bsqlite.Database.close(move db1)
-    bsqlite.Database.set_busy_timeout(mut db0, std.time.millis(0))
-    bsqlite.Database.set_busy_timeout(mut db1, std.time.millis(0))
+    configure_writer(mut db0, s)?
+    configure_writer(mut db1, s)?
 
     let world = new_world()
     let trace: Vec<model.TraceEvent> = []

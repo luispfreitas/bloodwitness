@@ -29,12 +29,14 @@ priv fn sample_scenario() -> model.Scenario {
                         sql: "SELECT count(*) FROM t",
                         when: Option.None,
                         save: Option.Some("existing"),
+                        params: .None,
                     },
                     model.Step {
                         id: "insert",
                         sql: "INSERT INTO t VALUES (?)",
                         when: Option.None,
                         save: Option.None,
+                        params: .None,
                     },
                 ],
             },
@@ -60,6 +62,7 @@ priv fn sample_scenario() -> model.Scenario {
             },
         ],
         limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+        connection: model.default_connection(),
     }
 }
 
@@ -392,4 +395,28 @@ test "error reports are valid JSON and readable text" {
     assert json.contains("bad \\\"x\\\" \\\\ path\\nline\\ttab\\u0001")
     let text: str = render_error_text("io", "cannot read file")
     assert text == "bloodwitness: io: cannot read file\n"
+}
+
+test "stale aborts have their own status, never a plain clean" {
+    let s: model.Scenario = sample_scenario()
+    let r: model.CheckReport = model.empty_check_report("booking")
+    r.schedules_explored = 70u64
+    r.schedules_total = 70u64
+    r.completed_schedules = 10u64
+    r.stale_snapshots = 20u64
+    let text: str = render_check_text(s, "s.toml", r, "stale_aborts", "repro.py", stock_info(false))
+    assert text.contains("ran to completion=10")
+    assert text.contains("in 20 interleaving(s) SQLite aborted a transaction")
+    assert text.contains("BUT TRANSACTIONS ABORT")
+    assert !text.contains("result: CLEAN")
+    assert !text.contains("BOUNDED")
+    let json: str = render_check_json(s, "s.toml", r, "stale_aborts", "repro.py", stock_info(false))
+    assert json.contains("\"status\":\"stale_aborts\"")
+    assert json.contains("\"completed_schedules\":10")
+    assert json.contains("\"foreign_keys\":false")
+    assert json.contains("\"on_stale_snapshot\":\"report\"")
+    r.bounded = true
+    r.schedules_total = 252u64
+    let bounded: str = render_check_text(s, "s.toml", r, "stale_aborts", "repro.py", stock_info(false))
+    assert bounded.contains("70 of 252 interleavings explored (BOUNDED")
 }

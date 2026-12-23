@@ -158,6 +158,7 @@ class ExamplesHostTest(unittest.TestCase):
         depth: int,
         lock_waits: int | None,
         extra_assert=None,
+        status: str = "clean",
     ):
         with tempfile.TemporaryDirectory(prefix="bw-clean-") as td:
             repro = Path(td) / "should_not_exist.py"
@@ -168,7 +169,7 @@ class ExamplesHostTest(unittest.TestCase):
                 0,
                 msg=f"{scenario}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
             )
-            self.assertEqual(data.get("status"), "clean", msg=data)
+            self.assertEqual(data.get("status"), status, msg=data)
             self.assertIsNone(data.get("finding"), msg=data)
             repro_obj = get_repro_obj(data)
             self.assertIsNone(repro_obj, msg=f"clean report should have null repro: {data!r}")
@@ -279,6 +280,7 @@ class ExamplesHostTest(unittest.TestCase):
         ("examples/oversell.toml", "stock_non_negative", 6, 20, 18),
         ("examples/ledger.toml", "no_negative_balance", 6, 20, 12),
         ("examples/job_queue.toml", "no_duplicate_claim", 6, 20, 12),
+        ("examples/lost_update.toml", "balance_matches_deposits", 6, 20, 12),
     ]
 
     def test_new_buggy_examples_finding_and_repro(self):
@@ -326,6 +328,7 @@ class ExamplesHostTest(unittest.TestCase):
         ("examples/oversell_fixed.toml", 252, 10, 250),
         ("examples/ledger_fixed.toml", 252, 10, 250),
         ("examples/job_queue_fixed.toml", 252, 10, 250),
+        ("examples/lost_update_fixed.toml", 252, 10, 250),
     ]
 
     def test_new_fixed_examples_clean(self):
@@ -335,7 +338,7 @@ class ExamplesHostTest(unittest.TestCase):
                     scenario, total=total, depth=depth, lock_waits=lock_waits
                 )
 
-    def test_stale_snapshot_example_is_clean_and_observes_stale_snapshots(self):
+    def test_stale_snapshot_example_reports_aborts_without_a_finding(self):
         scenario = "examples/stale_snapshot.toml"
 
         def assert_stale(data: dict):
@@ -348,14 +351,42 @@ class ExamplesHostTest(unittest.TestCase):
                 msg=f"expected stale snapshots to be observed: {expl!r}",
             )
 
-        # This scenario mixes folded lock waits (write attempted while the other
-        # transaction still holds the writer) with stale-snapshot aborts (write
-        # attempted after the other transaction committed), so only the stale
-        # count is asserted here; the exact split is implementation-defined
-        # within the engine's classification rules.
+        # The exact split between lock waits and stale aborts is compared with
+        # stock SQLite in test_differential.py.
         self.assert_clean_scenario(
-            scenario, total=70, depth=8, lock_waits=None, extra_assert=assert_stale
+            scenario,
+            total=70,
+            depth=8,
+            lock_waits=None,
+            extra_assert=assert_stale,
+            status="stale_aborts",
         )
+
+    def test_stale_snapshot_policies(self):
+        text = (ROOT / "examples/stale_snapshot.toml").read_text(encoding="utf-8")
+        for policy, status, code in (("retry", "clean", 0), ("fail", "finding", 1)):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory(prefix="bw-stale-") as td:
+                scenario = Path(td) / "scenario.toml"
+                scenario.write_text(
+                    f'{text}\n[connection]\non_stale_snapshot = "{policy}"\n', encoding="utf-8"
+                )
+                repro = Path(td) / "repro.py"
+                proc = self.check_json(str(scenario), repro=repro)
+                data = parse_json_stdout(self, proc)
+                self.assertEqual((data["status"], proc.returncode), (status, code), msg=data)
+                self.assertGreaterEqual(data["exploration"]["stale_snapshots"], 1)
+                if policy == "retry":
+                    self.assertFalse(repro.exists())
+                    continue
+                self.assertEqual(data["finding"]["invariant_id"], "sqlite_busy_snapshot")
+                assert_stock_verified(self, data)
+                run_repro_python(self, repro, "sqlite_busy_snapshot")
+                replay = run_cmd(
+                    [str(self.binary), "replay", str(scenario), get_replay_token(data), "--json"],
+                    cwd=Path(td),
+                )
+                self.assertEqual(replay.returncode, 1, msg=replay.stdout)
+                self.assertTrue(json.loads(replay.stdout)["reproduced"])
 
     # --- replay -----------------------------------------------------------
 

@@ -81,6 +81,8 @@ priv struct JsonModel {
     journal_mode: str,
     instances: u64,
     busy_timeout_ms: u64,
+    foreign_keys: bool,
+    on_stale_snapshot: str,
     lock_wait_policy: str,
 }
 
@@ -105,6 +107,7 @@ priv struct JsonExploration {
     depth: u64,
     max_depth: u64,
     bounded: bool,
+    completed_schedules: u64,
     lock_waits: u64,
     stale_snapshots: u64,
     tx_failures: u64,
@@ -497,6 +500,8 @@ pub fn render_check_json(s: model.Scenario, path: str, r: model.CheckReport, sta
             journal_mode: "wal",
             instances: 2u64,
             busy_timeout_ms: 0u64,
+            foreign_keys: s.connection.foreign_keys,
+            on_stale_snapshot: model.stale_policy_name(s.connection.on_stale_snapshot),
             lock_wait_policy: "folded_to_post_commit_order",
         },
         exploration: JsonExploration {
@@ -506,6 +511,7 @@ pub fn render_check_json(s: model.Scenario, path: str, r: model.CheckReport, sta
             depth: r.depth,
             max_depth: r.max_depth,
             bounded: r.bounded,
+            completed_schedules: r.completed_schedules,
             lock_waits: r.lock_waits,
             stale_snapshots: r.stale_snapshots,
             tx_failures: r.tx_failures,
@@ -529,7 +535,9 @@ pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, sta
     if s.description.len() > 0u64 {
         out.push("description: ${s.description}\n")
     }
-    out.push("model: 2 connections, journal_mode=wal, busy_timeout=0ms, lock_wait_policy=folded_to_post_commit_order\n")
+    let fk: str = if s.connection.foreign_keys { "on" } else { "off" }
+    let stale_policy: str = model.stale_policy_name(s.connection.on_stale_snapshot)
+    out.push("model: 2 connections, journal_mode=wal, busy_timeout=0ms, foreign_keys=${fk}, lock_wait_policy=folded_to_post_commit_order, on_stale_snapshot=${stale_policy}\n")
     out.push("shape: ${s.templates.len()} template(s) x ${s.instances.len()} instance(s), ${r.depth} total step(s), ${s.invariants.len()} invariant(s), max_depth ${r.max_depth}\n")
     out.push("serial oracle: ${r.single_instance_tested} single-instance check(s), ${r.serial_orders_tested} serial order(s) tested, ${r.serial_failures.len()} failure(s)\n")
     for sf in r.serial_failures {
@@ -549,7 +557,7 @@ pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, sta
     } else {
         out.push("coverage: COMPLETE within this two-instance model - all ${r.schedules_total} interleavings evaluated (exhaustive within this model only, not a general proof).\n")
     }
-    out.push("activity: lock-waits folded=${r.lock_waits}, stale snapshots=${r.stale_snapshots}, tx failures=${r.tx_failures}, failing schedules=${r.failing_schedules}\n")
+    out.push("activity: ran to completion=${r.completed_schedules}, lock-waits folded=${r.lock_waits}, stale snapshots=${r.stale_snapshots}, tx failures=${r.tx_failures}, failing schedules=${r.failing_schedules}\n")
     if r.finding is .Some(f) {
         out.push("shrink: ${f.initial_actions} -> ${f.final_actions} action(s), replays=${f.shrink_replays}; minimal plan: ${f.plan.len()} step(s)\n")
     } else {
@@ -627,6 +635,16 @@ pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, sta
         out.push("result: UNVERIFIED - candidate did not reproduce on stock SQLite; not reported as a finding; repro was not written (exit 2)\n")
     } else if status == "serial_bug" {
         out.push("result: SERIAL ORACLE FAILURE - scenario or invariant bug, not a concurrency finding; no interleavings explored (exit 2)\n")
+    } else if status == "stale_aborts" {
+        let scope: str = if r.bounded {
+            "the ${r.schedules_explored} of ${r.schedules_total} interleavings explored (BOUNDED; coverage is incomplete)"
+        } else {
+            "all ${r.schedules_total} interleavings (complete within this model)"
+        }
+        out.push("warning: in ${r.stale_snapshots} interleaving(s) SQLite aborted a transaction with SQLITE_BUSY_SNAPSHOT (\"database is locked\"): it had read, another connection committed, and then it tried to write. busy_timeout does not help.\n")
+        out.push("  fix: start the transaction with BEGIN IMMEDIATE, or roll back and retry it from BEGIN.\n")
+        out.push("  then: set on_stale_snapshot under [connection] to \"retry\" if the app already retries, or to \"fail\" to make these aborts fail the check.\n")
+        out.push("result: NO INVARIANT VIOLATION, BUT TRANSACTIONS ABORT - no invariant violation in ${scope}; ${r.stale_snapshots} hit a stale-snapshot abort (exit 0)\n")
     } else if status == "bounded_clean" {
         out.push("result: CLEAN (BOUNDED) - no invariant violation in the ${r.schedules_explored} of ${r.schedules_total} interleavings explored; coverage is incomplete (exit 0)\n")
     } else if status == "clean" {

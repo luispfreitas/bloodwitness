@@ -1242,7 +1242,7 @@ def constraint_and_stale_are_not_findings():
         proc = run_bin(["check", str(scn), "--json"], cwd=wd, timeout=CHECK_TIMEOUT)
         require(proc.returncode == 0, "stale snapshot scenario should be clean exit 0", proc)
         obj = parse_json_strict(proc.stdout, proc, "stale race")
-        require(obj.get("status") == "clean", f"stale race status must be clean, got {obj.get('status')!r}", proc)
+        require(obj.get("status") == "stale_aborts", f"stale race status must be stale_aborts, got {obj.get('status')!r}", proc)
         exp = obj["exploration"]
         require(exp["stale_snapshots"] >= 1, f"expected at least one stale snapshot, got {exp['stale_snapshots']}", proc)
         require(exp["failing_schedules"] == 0, "stale snapshot must not count as failing schedule", proc)
@@ -1509,6 +1509,21 @@ def sql_classification_forms_and_save_errors():
         )
         require(not (wd / "repro.py").exists(), "save runtime error wrote repro.py")
 
+    def save_no_row_is_null():
+        # Get-or-create: a lookup that finds nothing saves NULL, and is_null guards on it.
+        wd = mkwork("sql_save_norow")
+        schema = "CREATE TABLE u(id INTEGER PRIMARY KEY, email TEXT);"
+        steps = [
+            make_step("find", "SELECT id FROM u WHERE email = 'x'", save="id"),
+            make_step("create", "INSERT INTO u(email) VALUES ('x')", when='{ var = "id", op = "is_null" }'),
+        ]
+        inv = make_invariant("one_user", "SELECT count(*) FROM u", expected=1)
+        scn = scenario_path_in(wd, default_scenario(name=toml_str("sql_save_norow"), schema=toml_str(schema), templates=make_template("one", steps), invariants=inv))
+        proc = run_bin(["check", str(scn), "--json"], cwd=wd, timeout=CHECK_TIMEOUT)
+        require(proc.returncode == 1, "get-or-create race must be a verified finding", proc)
+        obj = parse_json_strict(proc.stdout, proc, "save no row")
+        require(obj["finding"]["invariant_id"] == "one_user", "get-or-create must violate one_user", proc)
+
     def params_binding():
         wd = mkwork("sql_params")
         schema = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n INTEGER);"
@@ -1542,9 +1557,9 @@ def sql_classification_forms_and_save_errors():
     sub("INSERT RETURNING", insert_returning)
     sub("internal semicolon rejected", internal_semicolon)
     sub("save on INSERT rejected", save_on_insert)
-    sub("save NULL", lambda: save_bad_runtime("null", "SELECT NULL"))
-    sub("save non-int", lambda: save_bad_runtime("text", "SELECT 'abc'"))
-    sub("save no row", lambda: save_bad_runtime("norow", "SELECT 1 WHERE 0"))
+    sub("save REAL", lambda: save_bad_runtime("real", "SELECT 1.5"))
+    sub("save BLOB", lambda: save_bad_runtime("blob", "SELECT x'00'"))
+    sub("save no row", save_no_row_is_null)
     sub("params binding", params_binding)
     if failures:
         raise Failure(f"{len(failures)} SQL/param subcase(s) failed:\n" + "\n".join(f" - {f}" for f in failures))
@@ -2766,7 +2781,7 @@ def optional_stale_snapshot_example():
     proc = run_bin(["check", str(path), "--json", "--repro", "out.py"], cwd=wd, timeout=CHECK_TIMEOUT)
     require(proc.returncode == 0, "stale_snapshot example must be clean (stale snapshot is not a finding)", proc)
     obj = parse_json_strict(proc.stdout, proc, "stale_snapshot example")
-    require(obj.get("status") in ("clean", "bounded_clean"), f"stale_snapshot status must be clean/bounded_clean, got {obj.get('status')!r}", proc)
+    require(obj.get("status") == "stale_aborts", f"stale_snapshot status must be stale_aborts, got {obj.get('status')!r}", proc)
     require(obj.get("finding") is None, "stale_snapshot example must not report a finding", proc)
     require(obj["exploration"]["stale_snapshots"] >= 1, "stale_snapshot example should exercise at least one stale snapshot", proc)
     require(not (wd / "out.py").exists(), "clean stale_snapshot example must not write repro")
@@ -2843,7 +2858,7 @@ def main():
     print(f"  note:   independent verification checks from docs/VERIFICATION.md; execution against binary now beginning")
     passed = failed = skipped = 0
     failed_names = []
-    with tempfile.TemporaryDirectory(prefix="bw-verify-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bw-verify-") as tmp:
         BASE_TMP = Path(tmp)
         for name, fn in CHECKS:
             try:

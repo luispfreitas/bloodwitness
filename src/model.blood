@@ -18,20 +18,37 @@ pub const SCENARIO_VERSION: u64 = 1
 /// Version reported by the CLI and written into JSON output.
 pub const TOOL_VERSION: str = "0.1.0"
 
-/// A literal value used for instance parameters, expected invariant values, or guard values.
+/// Violation id reported when a transaction aborts with SQLITE_BUSY_SNAPSHOT and the
+/// scenario asks for that to fail the check. Scenario invariants may not use this id.
+pub const STALE_FINDING_ID: str = "sqlite_busy_snapshot"
+
+/// A literal value used for instance parameters, saved variables, expected invariant
+/// values, or guard values.
+@derive(std.Eq, std.Show)
 pub enum ParamValue {
     Int { v: i64 },
     Str { v: str },
     Null,
 }
 
-/// A simple guard on a saved integer variable.
-/// `op` is one of: eq, ne, lt, le, gt, ge.
+/// A simple guard on a saved variable.
+/// `op` is one of: eq, ne (integer or text), lt, le, gt, ge (integer only), or
+/// is_null, not_null (which ignore `value`).
 @derive(std.Eq, std.Show)
 pub struct When {
     pub var: str,
     pub op: str,
-    pub value: i64,
+    pub value: ParamValue,
+}
+
+/// Where one `?` placeholder of a step gets its value.
+pub enum Binding {
+    /// A literal written in the step.
+    Literal { value: ParamValue },
+    /// The instance parameter at this zero-based index.
+    Param { index: u64 },
+    /// A variable saved by an earlier step on the same connection.
+    Var { name: str },
 }
 
 /// One statement-level step inside a transaction template.
@@ -40,6 +57,8 @@ pub struct Step {
     pub sql: str,
     pub when: Option<When>,
     pub save: Option<str>,
+    /// Explicit bindings, one per placeholder. `.None` binds the first instance params.
+    pub params: Option<Vec<Binding>>,
 }
 
 /// A named, ordered transaction template.
@@ -78,6 +97,40 @@ pub struct Limits {
     pub max_depth: u64,
 }
 
+/// How the modelled application treats a transaction that aborts because its read
+/// snapshot went stale (SQLITE_BUSY_SNAPSHOT, "database is locked").
+@derive(Copy, std.Eq, std.Show)
+pub enum StalePolicy {
+    /// Report the aborts under their own status; exit 0.
+    Report,
+    /// The application restarts the whole transaction, which is equivalent to an
+    /// interleaving that is enumerated anyway, so aborts are folded.
+    Retry,
+    /// An abort is a bug: shrink it, verify it on stock SQLite, and report a finding.
+    Fail,
+}
+
+/// Settings the modelled application applies to every connection it opens.
+@derive(Copy)
+pub struct Connection {
+    pub foreign_keys: bool,
+    pub on_stale_snapshot: StalePolicy,
+}
+
+/// SQLite's own defaults: foreign keys off, stale snapshots reported but not failing.
+pub fn default_connection() -> Connection {
+    Connection { foreign_keys: false, on_stale_snapshot: .Report }
+}
+
+/// Spelling of a stale-snapshot policy in scenario files and reports.
+pub fn stale_policy_name(p: StalePolicy) -> str {
+    match p {
+        .Report => "report",
+        .Retry => "retry",
+        .Fail => "fail",
+    }
+}
+
 /// A parsed and validated scenario.toml.
 pub struct Scenario {
     pub version: u64,
@@ -89,6 +142,7 @@ pub struct Scenario {
     pub instances: Vec<Instance>,
     pub invariants: Vec<Invariant>,
     pub limits: Limits,
+    pub connection: Connection,
 }
 
 /// A concrete statement in a replayable plan: run template step `step` on connection `conn`.
@@ -162,6 +216,8 @@ pub struct CheckReport {
     pub depth: u64,
     pub max_depth: u64,
     pub bounded: bool,
+    /// Schedules that ran to the end, so their invariants were actually checked.
+    pub completed_schedules: u64,
     pub lock_waits: u64,
     pub stale_snapshots: u64,
     pub tx_failures: u64,
@@ -183,6 +239,7 @@ pub fn empty_check_report(name: str) -> CheckReport {
         depth: 0u64,
         max_depth: 0u64,
         bounded: false,
+        completed_schedules: 0u64,
         lock_waits: 0u64,
         stale_snapshots: 0u64,
         tx_failures: 0u64,

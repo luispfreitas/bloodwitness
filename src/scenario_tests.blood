@@ -283,7 +283,7 @@ priv fn step_has_no_when(step: model.Step) -> bool {
 
 priv fn step_when_is(step: model.Step, var: str, op: str, value: i64) -> bool {
     if step.when is .Some(w) {
-        w.var == var && w.op == op && w.value == value
+        w.var == var && w.op == op && w.value == model.ParamValue.Int { v: value }
     } else {
         false
     }
@@ -693,7 +693,10 @@ test "guard validation errors" {
     assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { op = "eq", value = 0 } }"#), "missing required key 'var'")
     assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq" } }"#), "missing required key 'value'")
     assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq", value = 1.5 } }"#), "must be an integer")
-    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq", value = "x" } }"#), "must be an integer")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "lt", value = "x" } }"#), "must be an integer")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "is_null", value = 0 } }"#), "op 'is_null' takes no value")
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq", value = "x" } }"#))
+    assert accepts(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "not_null" } }"#))
     assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = 1, value = 0 } }"#), "must be a string")
     assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = { var = "v", op = "eq", value = 0, extra = 1 } }"#), "unknown key 'extra'")
     assert rejects(step_fixture(r#"{ sql = "SELECT 1", when = "v" }"#), "must be a table")
@@ -1113,5 +1116,95 @@ test "load parses the bundled example scenarios" {
         let f: model.Scenario = load("examples/booking_fixed.toml")?
         assert f.name == "booking_fixed"
         assert f.templates[0].steps.len() == 4u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step params, connection settings, and placeholder styles
+// ---------------------------------------------------------------------------
+
+/// Put `block` before the first [[templates]] table of a valid scenario.
+priv fn with_connection(block: str) -> str {
+    let src: str = step_fixture(r#"{ sql = "SELECT 1" }"#)
+    src.replace("[[templates]]", "$block\n[[templates]]")
+}
+
+priv fn with_schema(sql: str, connection: str) -> str {
+    let src: str = with_connection(connection)
+    let out: str = ""
+    for line in src.lines() {
+        if line.starts_with("schema = ") {
+            out.push("schema = '$sql'\n")
+        } else {
+            out.push("$line\n")
+        }
+    }
+    out
+}
+
+test "step params bind literals, instance params, and saved variables" {
+    let src: str = step_fixture(r#"{ sql = "SELECT 7", save = "v" },
+  { sql = "SELECT ?, ?, ?, ?", params = [{ var = "v" }, { param = 0 }, 5, "x"] }"#).replace("template = \"tx\"", "template = \"tx\"\nparams = [1]")
+    let s: model.Scenario = parse(src)?
+    let .Some(ps) = s.templates[0].steps[1].params else { assert false; return }
+    assert ps.len() == 4u64
+    assert ps[0] is .Var { name } && name == "v"
+    assert ps[1] is .Param { index } && index == 0u64
+    assert ps[2] is .Literal { value } && value == model.ParamValue.Int { v: 5i64 }
+    assert ps[3] is .Literal { value: text } && text == model.ParamValue.Str { v: "x" }
+    assert s.templates[0].steps[0].params is .None
+}
+
+test "step params validation errors" {
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = [] }"#), "has 1 placeholder(s) but its params list has 0")
+    assert rejects(step_fixture(r#"{ sql = "SELECT 1", params = [1] }"#), "has 0 placeholder(s) but its params list has 1")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = [{ var = "nope" }] }"#), "no earlier step of the template saves")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", save = "v", params = [{ var = "v" }] }"#), "no earlier step of the template saves")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = [{ param = -1 }] }"#), "must not be negative")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = [{ param = 9 }] }"#), "supplies only")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = [{ param = 0, var = "v" }] }"#), "exactly one of")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = [{ other = 1 }] }"#), "unknown key 'other'")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = [1.5] }"#), "must be an integer, a string")
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?", params = 1 }"#), "must be an array")
+}
+
+test "numbered and named placeholders are rejected, lookalikes are not" {
+    assert rejects(step_fixture(r#"{ sql = "SELECT ?1" }"#), "numbered placeholders")
+    assert rejects(step_fixture(r#"{ sql = "SELECT :name" }"#), "named placeholders")
+    assert rejects(step_fixture(r#"{ sql = "SELECT @name" }"#), "named placeholders")
+    assert rejects(step_fixture(r#"{ sql = "SELECT $name" }"#), "named placeholders")
+    assert accepts(step_fixture(r#"{ sql = "SELECT ':name ?1 @x', a$b, 1 -- :c ?2" }"#))
+}
+
+test "connection settings parse, default, and reject bad values" {
+    let d: model.Scenario = parse(step_fixture(r#"{ sql = "SELECT 1" }"#))?
+    assert !d.connection.foreign_keys
+    assert d.connection.on_stale_snapshot is .Report
+    let s: model.Scenario = parse(with_connection("[connection]\nforeign_keys = true\non_stale_snapshot = \"fail\""))?
+    assert s.connection.foreign_keys
+    assert s.connection.on_stale_snapshot is .Fail
+    let r: model.Scenario = parse(with_connection("[connection]\non_stale_snapshot = \"retry\""))?
+    assert r.connection.on_stale_snapshot is .Retry
+    assert rejects(with_connection("[connection]\nforeign_keys = 1"), "must be true or false")
+    assert rejects(with_connection("[connection]\non_stale_snapshot = \"ignore\""), "'ignore' is invalid")
+    assert rejects(with_connection("[connection]\nbusy_timeout = 5"), "unknown key 'busy_timeout'")
+}
+
+test "PRAGMA foreign_keys in schema needs an explicit connection setting" {
+    for sql in [
+        "PRAGMA foreign_keys=ON; CREATE TABLE t(x);",
+        "CREATE TABLE t(x); /* c */ pragma main . foreign_keys = 1",
+        "PRAGMA \"foreign_keys\"(ON);",
+    ] {
+        assert rejects(with_schema(sql, ""), "applies only to the setup connection")
+        assert accepts(with_schema(sql, "[connection]\nforeign_keys = true"))
+        assert accepts(with_schema(sql, "[connection]\nforeign_keys = false"))
+    }
+    for sql in [
+        "CREATE TABLE t(x); -- PRAGMA foreign_keys=ON",
+        "CREATE TABLE t(x TEXT DEFAULT \"PRAGMA foreign_keys=ON\");",
+        "PRAGMA foreign_keys; PRAGMA user_version=3;",
+    ] {
+        assert accepts(with_schema(sql, ""))
     }
 }
