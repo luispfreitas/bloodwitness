@@ -380,7 +380,10 @@ priv fn finding_replay_token(r: model.CheckReport) -> Option<str> {
 }
 
 priv fn check_repro_view(r: model.CheckReport, status: str, repro_path: str, stock: StockInfo) -> Option<JsonRepro> {
-    if r.finding is .Some(f) && (status == "finding" || status == "unverified") {
+    // Hard rule: a check report only names a repro/finding after stock verification.
+    // Unverified JSON keeps finding, repro and replay_token null (text may describe the
+    // rejected candidate as a non-finding diagnostic).
+    if r.finding is .Some(f) && status == "finding" && stock.verified {
         let _ = f
         return Option.Some(JsonRepro {
             path: repro_path.clone(),
@@ -467,13 +470,17 @@ pub fn render_error_text(kind: str, message: str) -> str {
 // ---------------------------------------------------------------------------
 
 pub fn render_check_json(s: model.Scenario, path: str, r: model.CheckReport, status: str, repro_path: str, stock: StockInfo) -> str {
-    let finding_view: Option<JsonFinding> = if r.finding is .Some(f) {
+    // Only a stock-verified "finding" exposes finding/repro/replay_token. For "unverified"
+    // (and clean/serial_bug) those fields stay null so no JSON consumer can mistake a
+    // rejected candidate for a reported finding.
+    let reported: bool = status == "finding" && stock.verified
+    let finding_view: Option<JsonFinding> = if reported && r.finding is .Some(f) {
         Option.Some(json_finding(s, f))
     } else {
         Option.None
     }
     let repro_view: Option<JsonRepro> = check_repro_view(r, status, repro_path, stock)
-    let token_view: Option<str> = finding_replay_token(r)
+    let token_view: Option<str> = if reported { finding_replay_token(r) } else { Option.None }
     let elapsed_ms: f64 = r.elapsed_ns.to_f64() / 1000000.0
     let per_sec: f64 = if r.elapsed_ns == 0u64 {
         0.0

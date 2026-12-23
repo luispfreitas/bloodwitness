@@ -345,7 +345,12 @@ serial_orders_tested, serial_failures:[{order, violations:[{id,got,expected}]}]}
 [{conn, instance, step, step_id, sql, status, value}], violations [{id,description,got,expected}],
 shrink {initial_actions, final_actions, replays}, `repro` {path, stock_verified,
 stock_sqlite_version, marker} or null, `replay_token` (string or null), `timing`
-{elapsed_ms, schedules_per_sec}. For error output under `--json`:
+{elapsed_ms, schedules_per_sec}. Only `status == "finding"` (stock-verified) may populate
+`finding`, `repro`, or `replay_token`; for `status == "unverified"` all three are `null`
+(and for `clean`/`bounded_clean`/`serial_bug` as well), so no JSON consumer can mistake a
+rejected candidate for a reported finding. Text mode may still show the rejected
+candidate under an explicit `CANDIDATE VIOLATION (UNVERIFIED - not reported as a finding)`
+heading. For error output under `--json`:
 `{"tool":"bloodwitness","version":"0.1.0","status":"error","error":{"kind":"...","message":"..."}}`.
 JSON escaping must be correct (backslash, quote, control chars, newlines).
 

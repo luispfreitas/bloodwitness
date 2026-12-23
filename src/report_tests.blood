@@ -293,10 +293,12 @@ test "unverified candidate is clearly not a finding and repro is not written" {
     let json: str = render_check_json(s, "examples/booking.toml", r, "unverified", "repro.py", stock)
     assert is_valid_json(json)
     assert json.contains("\"status\":\"unverified\"")
-    assert json.contains("\"stock_verified\":false")
-    assert json.contains("\"repro\":{\"path\":\"repro.py\",\"stock_verified\":false")
+    assert json.contains("\"finding\":null")
+    assert json.contains("\"repro\":null")
+    assert json.contains("\"replay_token\":null")
     assert !json.contains("\"status\":\"finding\"")
-    assert json.contains("\"invariant_id\":\"no_double_booking\"")
+    assert !json.contains("\"invariant_id\":\"no_double_booking\"")
+    assert !json.contains("stock_verified")
 }
 
 priv fn sample_plan() -> Vec<model.Action> {

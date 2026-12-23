@@ -56,8 +56,7 @@ jobs:
         run: python3 tests/host/run_host_tests.py
 
       - name: Example checks
-        # ORCHESTRATOR: verify expected exit codes, replay token, and JSON fields against
-        # the integrated binary and update if the canonical output differs.
+        # Verifies expected exit codes, the canonical replay token, and JSON fields.
         run: |
           set -euo pipefail
 

@@ -312,6 +312,17 @@ priv fn make_event(conn: u64, step_idx: u64, step: model.Step, status: str, valu
     }
 }
 
+/// One-line SQL context for fatal diagnostics. bsqlite error text is often generic
+/// ("not found"), so include the offending statement (bounded) to name the object.
+priv fn sql_excerpt(sql: str, max_len: u64) -> str {
+    let flat: str = sql.trim().replace("\r", " ").replace("\n", " ").replace("\t", " ").clone()
+    if flat.len() <= max_len {
+        return flat
+    }
+    let cut: u64 = flat.floor_char_boundary(max_len)
+    "${flat[0..cut]}..."
+}
+
 priv fn best_effort_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
     match (try db.exec("ROLLBACK")) {
         .Ok(_) | .Err(_) => (),
@@ -367,7 +378,7 @@ priv fn classify_sqlite_error(
         }
     }
     let text = bsqlite.error_text(e)
-    fail model.err("engine: instance ${inst.name} step ${step.id}: $text")
+    fail model.err("engine: instance ${inst.name} step ${step.id}: $text [SQL: ${sql_excerpt(step.sql, 160u64)}]")
 }
 
 priv fn perform_action(
@@ -528,7 +539,7 @@ priv fn remove_stale_template_files() needs { std.sys.Fs } {
 priv fn exec_template_stage(mut db: bsqlite.Database, sql: str, stage: str) -> () needs { std.sys.Fs } fails { model.Error } {
     let outcome = try {
         db.exec(sql)?
-    } catch { e => fail model.err("engine: template $stage failed: ${bsqlite.error_text(e)}") }
+    } catch { e => fail model.err("engine: template $stage failed: ${bsqlite.error_text(e)} [SQL: ${sql_excerpt(sql, 160u64)}]") }
     let _ = outcome
 }
 
