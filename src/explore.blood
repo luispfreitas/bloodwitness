@@ -1,8 +1,327 @@
 namespace explore
 
+priv const MAX_SCHEDULES_CAP: u64 = 100_000u64
+priv const MAX_TOTAL_STEPS: u64 = 24u64
+
+/// Resolve the schedule cap: a positive override wins, otherwise the scenario limit;
+/// either way the result is capped at 100000. A zero override or zero limit is rejected.
+priv fn resolve_max_schedules(limit: u64, override: Option<u64>) -> u64 fails { model.Error } {
+    let raw: u64 = match override {
+        .Some(n) => if n == 0u64 {
+            fail .Message { msg: "explore: max_schedules override must be positive" }
+        } else {
+            n
+        },
+        .None => if limit == 0u64 {
+            fail .Message { msg: "explore: scenario limits.max_schedules must be positive" }
+        } else {
+            limit
+        },
+    }
+    if raw > MAX_SCHEDULES_CAP { MAX_SCHEDULES_CAP } else { raw }
+}
+
+/// Look up the template named by instance `idx` and return its step count.
+priv fn instance_step_count(s: model.Scenario, idx: u64) -> u64 fails { model.Error } {
+    let inst_name: str = s.instances[idx].name.clone()
+    let template_name: str = s.instances[idx].template.clone()
+    for t in s.templates {
+        if t.name == template_name {
+            return t.steps.len()
+        }
+    }
+    fail .Message { msg: "explore: instance \"$inst_name\" references unknown template \"$template_name\"" }
+}
+
+/// Binomial coefficient C(n, k); n is bounded by the 24-step exploration limit so u64 is ample.
+priv fn binomial(n: u64, k_in: u64) -> u64 {
+    if k_in > n {
+        return 0u64
+    }
+    let k: u64 = if k_in > n - k_in { n - k_in } else { k_in }
+    let result: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= k {
+        result = result * (n - k + i) / i
+        i += 1u64
+    }
+    result
+}
+
+/// Build a plan running `steps` consecutive steps of instance `conn` alone.
+priv fn single_plan(conn: u64, steps: u64) -> Vec<model.Action> {
+    let plan: Vec<model.Action> = Vec.with_capacity<model.Action>(steps)
+    for step in 0..steps {
+        plan.push(model.Action { conn, step })
+    }
+    plan
+}
+
+/// Build a serial plan: all steps of one instance, then all steps of another.
+priv fn serial_plan(
+    first_conn: u64,
+    first_steps: u64,
+    second_conn: u64,
+    second_steps: u64,
+) -> Vec<model.Action> {
+    let plan: Vec<model.Action> = Vec.with_capacity<model.Action>(first_steps + second_steps)
+    for step in 0..first_steps {
+        plan.push(model.Action { conn: first_conn, step })
+    }
+    for step in 0..second_steps {
+        plan.push(model.Action { conn: second_conn, step })
+    }
+    plan
+}
+
+/// Call the engine with a fresh unique run id drawn from the shared counter.
+priv fn eval_plan(
+    s: model.Scenario,
+    template: Vec<u8>,
+    plan: Vec<model.Action>,
+    mut next_run_id: u64,
+) -> model.EvalOutcome needs { std.sys.Fs } fails { model.Error } {
+    let run_id: u64 = next_run_id
+    next_run_id += 1u64
+    engine.evaluate_plan(s, template, plan, run_id)?
+}
+
+priv fn serial_synthetic(order: str, got: str) -> model.SerialFailure {
+    let violations: Vec<model.InvariantViolation> = []
+    violations.push(model.InvariantViolation {
+        id: "serial",
+        description: "serial execution did not complete cleanly",
+        sql: "",
+        got: got.clone(),
+        expected: "completed",
+    })
+    model.SerialFailure { order: order.clone(), violations }
+}
+
+/// Record a serial-oracle evaluation failure, if any, into `failures`.
+priv fn record_serial(order: str, move outcome: model.EvalOutcome, mut failures: Vec<model.SerialFailure>) {
+    match move outcome {
+        .Completed { violations, .. } => {
+            if violations.len() > 0u64 {
+                failures.push(model.SerialFailure { order: order.clone(), violations })
+            }
+        }
+        .LockWait { conn, step, .. } => {
+            failures.push(serial_synthetic(order, "lock_wait at conn $conn step $step"))
+        }
+        .StaleSnapshot { conn, step, .. } => {
+            failures.push(serial_synthetic(order, "stale_snapshot at conn $conn step $step"))
+        }
+        .TxFailed { conn, step, reason, .. } => {
+            failures.push(serial_synthetic(order, "tx_failed at conn $conn step $step: $reason"))
+        }
+    }
+}
+
+/// Accept a shrink replay only when it completed and its *first* violated invariant
+/// matches the first violated invariant of the current best plan.
+priv fn shrink_accept(
+    move outcome: model.EvalOutcome,
+    target_id: str,
+) -> Option<(Vec<model.TraceEvent>, Vec<model.InvariantViolation>)> {
+    match move outcome {
+        .Completed { violations, trace } => {
+            if violations.len() > 0u64 && violations[0u64].id == target_id {
+                Option.Some((trace, violations))
+            } else {
+                Option.None
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn invariant_description(s: model.Scenario, id: str, fallback: str) -> str {
+    for inv in s.invariants {
+        if inv.id == id {
+            return inv.description.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn elapsed_since(start_ns: u64) -> u64 {
+    let end_ns: u64 = std.perf.now_ns()
+    if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+}
+
 /// Run serial oracle, bounded two-instance exploration, selection, and shrinking.
 pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> model.CheckReport needs { std.sys.Fs } fails { model.Error } {
-    let _ = s
-    let _ = max_schedules_override
-    fail .Message { msg: "explorer not implemented yet" }
+    if s.instances.len() != 2u64 {
+        fail .Message { msg: "explore: expected exactly 2 instances (found ${s.instances.len()})" }
+    }
+    let max_schedules: u64 = resolve_max_schedules(s.limits.max_schedules, max_schedules_override)?
+    let n0: u64 = instance_step_count(s, 0u64)?
+    let n1: u64 = instance_step_count(s, 1u64)?
+    let total: u64 = n0 + n1
+    if total > MAX_TOTAL_STEPS {
+        fail .Message { msg: "explore: total step count $total exceeds $MAX_TOTAL_STEPS" }
+    }
+    let schedules_total: u64 = binomial(total, n0)
+    let template: Vec<u8> = engine.create_template(s)?
+    let start_ns: u64 = std.perf.now_ns()
+    let next_run_id: u64 = 0u64
+    let name0: str = s.instances[0u64].name.clone()
+    let name1: str = s.instances[1u64].name.clone()
+
+    // Serial oracle: each instance alone, then both serial orders, all on fresh databases.
+    // Each single-instance plan uses that instance's own connection index (0 or 1) so the
+    // engine selects that instance's template and params under the evaluate_plan contract.
+    let serial_failures: Vec<model.SerialFailure> = []
+    let single0: Vec<model.Action> = single_plan(0u64, n0)
+    let outcome_single0: model.EvalOutcome = eval_plan(s, template, single0, mut next_run_id)?
+    record_serial("single:$name0", move outcome_single0, mut serial_failures)
+    let single1: Vec<model.Action> = single_plan(1u64, n1)
+    let outcome_single1: model.EvalOutcome = eval_plan(s, template, single1, mut next_run_id)?
+    record_serial("single:$name1", move outcome_single1, mut serial_failures)
+    let order01: Vec<model.Action> = serial_plan(0u64, n0, 1u64, n1)
+    let outcome_order01: model.EvalOutcome = eval_plan(s, template, order01, mut next_run_id)?
+    record_serial("serial:$name0->$name1", move outcome_order01, mut serial_failures)
+    let order10: Vec<model.Action> = serial_plan(1u64, n1, 0u64, n0)
+    let outcome_order10: model.EvalOutcome = eval_plan(s, template, order10, mut next_run_id)?
+    record_serial("serial:$name1->$name0", move outcome_order10, mut serial_failures)
+
+    if serial_failures.len() > 0u64 {
+        return model.CheckReport {
+            scenario_name: s.name.clone(),
+            schedules_explored: 0u64,
+            schedules_total,
+            max_schedules,
+            depth: total,
+            max_depth: s.limits.max_depth,
+            bounded: false,
+            lock_waits: 0u64,
+            stale_snapshots: 0u64,
+            tx_failures: 0u64,
+            failing_schedules: 0u64,
+            serial_orders_tested: 2u64,
+            single_instance_tested: 2u64,
+            serial_failures,
+            finding: Option.None,
+            elapsed_ns: elapsed_since(start_ns),
+        }
+    }
+
+    // Bounded interleaving enumeration.
+    // Each position p in 0..total reads bit p of a u64 mask: bit 1 selects instance 0
+    // (conn 0), bit 0 selects instance 1 (conn 1). Only masks with exactly n0 one-bits
+    // are evaluated, so both per-instance step streams are consumed exactly once.
+    // Masks are visited in ascending numeric order for deterministic search.
+    let explored: u64 = 0u64
+    let lock_waits: u64 = 0u64
+    let stale_snapshots: u64 = 0u64
+    let tx_failures: u64 = 0u64
+    let failing_schedules: u64 = 0u64
+    let best_plan: Vec<model.Action> = []
+    let best_trace: Vec<model.TraceEvent> = []
+    let best_violations: Vec<model.InvariantViolation> = []
+    let have_best: bool = false
+    let mask: u64 = 0u64
+    let mask_limit: u64 = 1u64 << total
+    while mask < mask_limit && explored < max_schedules {
+        if std.u64.popcount(mask) == n0 {
+            let plan: Vec<model.Action> = Vec.with_capacity<model.Action>(total)
+            let next0: u64 = 0u64
+            let next1: u64 = 0u64
+            for pos in 0..total {
+                if ((mask >> pos) & 1u64) == 1u64 {
+                    plan.push(model.Action { conn: 0u64, step: next0 })
+                    next0 += 1u64
+                } else {
+                    plan.push(model.Action { conn: 1u64, step: next1 })
+                    next1 += 1u64
+                }
+            }
+            let outcome: model.EvalOutcome = eval_plan(s, template, plan, mut next_run_id)?
+            explored += 1u64
+            match move outcome {
+                .Completed { violations, trace } => {
+                    if violations.len() > 0u64 {
+                        failing_schedules += 1u64
+                        if !have_best {
+                            best_plan = plan.clone()
+                            best_trace = trace
+                            best_violations = violations
+                            have_best = true
+                        }
+                    }
+                }
+                .LockWait { .. } => { lock_waits += 1u64 }
+                .StaleSnapshot { .. } => { stale_snapshots += 1u64 }
+                .TxFailed { .. } => { tx_failures += 1u64 }
+            }
+        }
+        mask += 1u64
+    }
+    let bounded: bool = explored < schedules_total
+
+    // Greedy shrink: repeatedly prefer removing action i; on an accepted removal restart
+    // from 0. The loop ends after one complete pass removes nothing. Replays use fresh run ids.
+    let shrink_replays: u64 = 0u64
+    let finding: Option<model.Finding> = Option.None
+    if have_best {
+        let target_id: str = best_violations[0u64].id.clone()
+        let fallback_description: str = best_violations[0u64].description.clone()
+        let description: str = invariant_description(s, target_id, fallback_description)
+        let remove_at: u64 = 0u64
+        while remove_at < best_plan.len() {
+            let candidate: Vec<model.Action> = Vec.with_capacity<model.Action>(best_plan.len() - 1u64)
+            for k in 0..best_plan.len() {
+                if k != remove_at {
+                    candidate.push(best_plan[k])
+                }
+            }
+            let outcome: model.EvalOutcome = eval_plan(s, template, candidate, mut next_run_id)?
+            shrink_replays += 1u64
+            let accepted = shrink_accept(move outcome, target_id)
+            match move accepted {
+                .Some((trace, violations)) => {
+                    best_plan = candidate
+                    best_trace = trace
+                    best_violations = violations
+                    remove_at = 0u64
+                }
+                .None => {
+                    remove_at += 1u64
+                }
+            }
+        }
+        let final_actions: u64 = best_plan.len()
+        let token: str = repro.replay_token(best_plan)
+        finding = Option.Some(model.Finding {
+            invariant_id: target_id,
+            description,
+            plan: best_plan,
+            trace: best_trace,
+            violations: best_violations,
+            initial_actions: total,
+            final_actions,
+            shrink_replays,
+            replay_token: token,
+        })
+    }
+
+    model.CheckReport {
+        scenario_name: s.name.clone(),
+        schedules_explored: explored,
+        schedules_total,
+        max_schedules,
+        depth: total,
+        max_depth: s.limits.max_depth,
+        bounded,
+        lock_waits,
+        stale_snapshots,
+        tx_failures,
+        failing_schedules,
+        serial_orders_tested: 2u64,
+        single_instance_tested: 2u64,
+        serial_failures,
+        finding,
+        elapsed_ns: elapsed_since(start_ns),
+    }
 }

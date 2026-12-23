@@ -1,0 +1,365 @@
+namespace explore
+
+// These tests construct model.Scenario values directly (bypassing the scenario parser) and
+// exercise explore.run_check end-to-end. They require the merged engine and repro modules;
+// in an explore-only worktree those modules are stubs, so full execution is expected after
+// integration. Expected counts are documented beside each assertion.
+
+priv fn booking_steps() -> Vec<model.Step> {
+    let steps: Vec<model.Step> = []
+    steps.push(model.Step {
+        id: "check",
+        sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
+        when: Option.None,
+        save: Option.Some("existing"),
+    })
+    steps.push(model.Step {
+        id: "insert",
+        sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
+        when: Option.Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+        save: Option.None,
+    })
+    steps
+}
+
+priv fn booking_schema() -> str {
+    "CREATE TABLE bookings (id INTEGER PRIMARY KEY, room INTEGER NOT NULL, day INTEGER NOT NULL, who TEXT NOT NULL); CREATE INDEX bookings_room_day ON bookings(room, day);"
+}
+
+priv fn booking_invariant() -> model.Invariant {
+    model.Invariant {
+        id: "no_double_booking",
+        sql: "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)",
+        kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+        description: "A room can have at most one booking per day.",
+    }
+}
+
+// Mirrors examples/booking.toml: 2 steps per instance, C(4,2)=6 interleavings, 4 failing.
+priv fn booking_scenario() -> model.Scenario {
+    let templates: Vec<model.Template> = []
+    templates.push(model.Template { name: "book", steps: booking_steps() })
+    let params0: Vec<model.ParamValue> = []
+    params0.push(model.ParamValue.Str { v: "alice" })
+    let params1: Vec<model.ParamValue> = []
+    params1.push(model.ParamValue.Str { v: "bob" })
+    let instances: Vec<model.Instance> = []
+    instances.push(model.Instance { name: "T1", template: "book", params: params0 })
+    instances.push(model.Instance { name: "T2", template: "book", params: params1 })
+    let invariants: Vec<model.Invariant> = []
+    invariants.push(booking_invariant())
+    model.Scenario {
+        version: 1u64,
+        name: "booking",
+        description: "Double-booking: two check-then-act bookers both reserve room 1 on day 5.",
+        schema_sql: booking_schema(),
+        data_sql: "INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');",
+        templates,
+        instances,
+        invariants,
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+// Mirrors examples/booking_fixed.toml: 4 steps per instance, C(8,4)=70 interleavings,
+// 68 lock-waits folded, 2 completed serialized schedules, 0 findings.
+priv fn booking_fixed_scenario() -> model.Scenario {
+    let steps: Vec<model.Step> = []
+    steps.push(model.Step {
+        id: "begin",
+        sql: "BEGIN IMMEDIATE",
+        when: Option.None,
+        save: Option.None,
+    })
+    steps.push(model.Step {
+        id: "check",
+        sql: "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5",
+        when: Option.None,
+        save: Option.Some("existing"),
+    })
+    steps.push(model.Step {
+        id: "insert",
+        sql: "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
+        when: Option.Some(model.When { var: "existing", op: "eq", value: 0i64 }),
+        save: Option.None,
+    })
+    steps.push(model.Step {
+        id: "commit",
+        sql: "COMMIT",
+        when: Option.None,
+        save: Option.None,
+    })
+    let templates: Vec<model.Template> = []
+    templates.push(model.Template { name: "book", steps })
+    let params0: Vec<model.ParamValue> = []
+    params0.push(model.ParamValue.Str { v: "alice" })
+    let params1: Vec<model.ParamValue> = []
+    params1.push(model.ParamValue.Str { v: "bob" })
+    let instances: Vec<model.Instance> = []
+    instances.push(model.Instance { name: "T1", template: "book", params: params0 })
+    instances.push(model.Instance { name: "T2", template: "book", params: params1 })
+    let invariants: Vec<model.Invariant> = []
+    invariants.push(booking_invariant())
+    model.Scenario {
+        version: 1u64,
+        name: "booking_fixed",
+        description: "Double-booking fixed: BEGIN IMMEDIATE serializes the check-then-act transaction.",
+        schema_sql: booking_schema(),
+        data_sql: "INSERT INTO bookings(room, day, who) VALUES (1, 4, 'seed');",
+        templates,
+        instances,
+        invariants,
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+priv fn run_booking_scenario(override: Option<u64>) -> model.CheckReport needs { std.sys.Fs } fails { model.Error } {
+    let s: model.Scenario = booking_scenario()
+    explore.run_check(s, override)?
+}
+
+// Scenario whose invariant fails even when a single transaction runs alone.
+priv fn serial_failing_scenario() -> model.Scenario {
+    let steps: Vec<model.Step> = []
+    steps.push(model.Step {
+        id: "insert",
+        sql: "INSERT INTO log(v) VALUES (1)",
+        when: Option.None,
+        save: Option.None,
+    })
+    let templates: Vec<model.Template> = []
+    templates.push(model.Template { name: "ins", steps })
+    let params: Vec<model.ParamValue> = []
+    let instances: Vec<model.Instance> = []
+    instances.push(model.Instance { name: "T1", template: "ins", params: params.clone() })
+    instances.push(model.Instance { name: "T2", template: "ins", params })
+    let invariants: Vec<model.Invariant> = []
+    invariants.push(model.Invariant {
+        id: "empty_table",
+        sql: "SELECT count(*) FROM log",
+        kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+        description: "Seed table must stay empty.",
+    })
+    model.Scenario {
+        version: 1u64,
+        name: "serial_bug",
+        description: "Invariant fails serially.",
+        schema_sql: "CREATE TABLE log (v INTEGER);",
+        data_sql: "",
+        templates,
+        instances,
+        invariants,
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+// Scenario whose template leaves an open transaction at the end of every serial plan.
+priv fn open_tx_scenario() -> model.Scenario {
+    let steps: Vec<model.Step> = []
+    steps.push(model.Step {
+        id: "begin",
+        sql: "BEGIN",
+        when: Option.None,
+        save: Option.None,
+    })
+    let templates: Vec<model.Template> = []
+    templates.push(model.Template { name: "tx", steps })
+    let params: Vec<model.ParamValue> = []
+    let instances: Vec<model.Instance> = []
+    instances.push(model.Instance { name: "T1", template: "tx", params: params.clone() })
+    instances.push(model.Instance { name: "T2", template: "tx", params })
+    let invariants: Vec<model.Invariant> = []
+    invariants.push(model.Invariant {
+        id: "always_zero",
+        sql: "SELECT 0",
+        kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+        description: "Trivial invariant.",
+    })
+    model.Scenario {
+        version: 1u64,
+        name: "open_tx",
+        description: "Every serial plan ends in an open transaction.",
+        schema_sql: "CREATE TABLE t (x INTEGER);",
+        data_sql: "",
+        templates,
+        instances,
+        invariants,
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+// Distinct templates per instance: invariant fails only because of T2's own template, so
+// single:T2 must catch it (each single-instance serial plan uses its own instance conn).
+priv fn distinct_template_scenario() -> model.Scenario {
+    let steps_one: Vec<model.Step> = []
+    steps_one.push(model.Step {
+        id: "ins1",
+        sql: "INSERT INTO log(v) VALUES (1)",
+        when: Option.None,
+        save: Option.None,
+    })
+    let steps_two: Vec<model.Step> = []
+    steps_two.push(model.Step {
+        id: "ins2",
+        sql: "INSERT INTO log(v) VALUES (2)",
+        when: Option.None,
+        save: Option.None,
+    })
+    let templates: Vec<model.Template> = []
+    templates.push(model.Template { name: "one", steps: steps_one })
+    templates.push(model.Template { name: "two", steps: steps_two })
+    let params: Vec<model.ParamValue> = []
+    let instances: Vec<model.Instance> = []
+    instances.push(model.Instance { name: "T1", template: "one", params: params.clone() })
+    instances.push(model.Instance { name: "T2", template: "two", params })
+    let invariants: Vec<model.Invariant> = []
+    invariants.push(model.Invariant {
+        id: "no_two",
+        sql: "SELECT count(*) FROM log WHERE v = 2",
+        kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+        description: "No row with value 2 allowed.",
+    })
+    model.Scenario {
+        version: 1u64,
+        name: "distinct_templates",
+        description: "T2's template alone violates the invariant.",
+        schema_sql: "CREATE TABLE log (v INTEGER);",
+        data_sql: "",
+        templates,
+        instances,
+        invariants,
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+test "booking scenario explores 6 interleavings, records 4 failures, and finds a minimal plan" {
+    provide { std.sys.MemFs } {
+        let report: model.CheckReport = run_booking_scenario(Option.None)?
+        // Serial oracle: both singles and both serial orders complete cleanly.
+        assert report.serial_failures.len() == 0u64
+        assert report.single_instance_tested == 2u64
+        assert report.serial_orders_tested == 2u64
+        // 2 steps per instance: total depth 4, C(4,2)=6 interleavings, 4 double-booking failures.
+        assert report.depth == 4u64
+        assert report.max_depth == 16u64
+        assert report.max_schedules == 1000u64
+        assert report.schedules_total == 6u64
+        assert report.schedules_explored == 6u64
+        assert !report.bounded
+        assert report.lock_waits == 0u64
+        assert report.stale_snapshots == 0u64
+        assert report.tx_failures == 0u64
+        assert report.failing_schedules == 4u64
+        assert report.finding is .Some(_)
+        if report.finding is .Some(f) {
+            assert f.invariant_id == "no_double_booking"
+            assert f.description == "A room can have at most one booking per day."
+            // First failing mask is 5: 0.0, 1.0, 0.1, 1.1; every action is needed after shrinking.
+            assert f.initial_actions == 4u64
+            assert f.final_actions == 4u64
+            assert f.shrink_replays == 4u64
+            assert f.plan.len() == 4u64
+            assert f.trace.len() == 4u64
+            assert f.violations.len() == 1u64
+            assert f.violations[0u64].id == "no_double_booking"
+            assert f.replay_token == "bw1:4:0.0,1.0,0.1,1.1"
+        }
+    }
+}
+
+test "booking_fixed scenario folds 68 lock waits and reports no finding" {
+    provide { std.sys.MemFs } {
+        let s: model.Scenario = booking_fixed_scenario()
+        let report: model.CheckReport = explore.run_check(s, Option.None)?
+        assert report.serial_failures.len() == 0u64
+        assert report.single_instance_tested == 2u64
+        assert report.serial_orders_tested == 2u64
+        // 4 steps per instance: total depth 8, C(8,4)=70 interleavings.
+        assert report.depth == 8u64
+        assert report.schedules_total == 70u64
+        assert report.schedules_explored == 70u64
+        assert !report.bounded
+        assert report.lock_waits == 68u64
+        assert report.stale_snapshots == 0u64
+        assert report.tx_failures == 0u64
+        assert report.failing_schedules == 0u64
+        assert report.finding is .None
+    }
+}
+
+test "max_schedules override bounds search and cap applies consistently" {
+    provide { std.sys.MemFs } {
+        let report: model.CheckReport = run_booking_scenario(Option.Some(2u64))?
+        assert report.max_schedules == 2u64
+        assert report.schedules_total == 6u64
+        assert report.schedules_explored == 2u64
+        assert report.bounded
+        // First two candidates: mask 3 (serialized, clean), mask 5 (double booking).
+        assert report.failing_schedules == 1u64
+        assert report.finding is .Some(_)
+    }
+    provide { std.sys.MemFs } {
+        let report: model.CheckReport = run_booking_scenario(Option.Some(200_000u64))?
+        assert report.max_schedules == 100_000u64
+        assert report.schedules_explored == 6u64
+        assert report.schedules_total == 6u64
+        assert !report.bounded
+    }
+}
+
+test "zero max_schedules override is rejected with model.Error" {
+    provide { std.sys.MemFs } {
+        let s: model.Scenario = booking_scenario()
+        let rejected: bool = try {
+            let _ = explore.run_check(s, Option.Some(0u64))?
+            false
+        } catch {
+            model.Error.Message { .. } => true,
+        }
+        assert rejected
+    }
+}
+
+test "serial invariant failure returns early with four serial failures and no finding" {
+    provide { std.sys.MemFs } {
+        let s: model.Scenario = serial_failing_scenario()
+        let report: model.CheckReport = explore.run_check(s, Option.None)?
+        assert report.serial_failures.len() == 4u64
+        assert report.serial_failures[0u64].order == "single:T1"
+        assert report.serial_failures[1u64].order == "single:T2"
+        assert report.serial_failures[2u64].order == "serial:T1->T2"
+        assert report.serial_failures[3u64].order == "serial:T2->T1"
+        assert report.serial_failures[0u64].violations[0u64].id == "empty_table"
+        assert report.schedules_explored == 0u64
+        assert report.schedules_total == 2u64
+        assert report.single_instance_tested == 2u64
+        assert report.serial_orders_tested == 2u64
+        assert report.finding is .None
+    }
+}
+
+test "serial lock-wait or open-transaction failures use synthetic serial violations" {
+    provide { std.sys.MemFs } {
+        let s: model.Scenario = open_tx_scenario()
+        let report: model.CheckReport = explore.run_check(s, Option.None)?
+        assert report.serial_failures.len() == 4u64
+        assert report.serial_failures[0u64].violations.len() == 1u64
+        assert report.serial_failures[0u64].violations[0u64].id == "serial"
+        assert report.serial_failures[0u64].violations[0u64].got.contains("tx_failed")
+        assert report.schedules_explored == 0u64
+        assert report.finding is .None
+    }
+}
+
+test "single-instance serial oracle exercises instance 1's own template and params" {
+    provide { std.sys.MemFs } {
+        let s: model.Scenario = distinct_template_scenario()
+        let report: model.CheckReport = explore.run_check(s, Option.None)?
+        assert report.serial_failures.len() == 3u64
+        assert report.serial_failures[0u64].order == "single:T2"
+        assert report.serial_failures[1u64].order == "serial:T1->T2"
+        assert report.serial_failures[2u64].order == "serial:T2->T1"
+        assert report.schedules_explored == 0u64
+        assert report.finding is .None
+    }
+}
