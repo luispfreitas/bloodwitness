@@ -660,3 +660,28 @@ Results on the changed tree (same host, Python 3.14.10, SQLite 3.54.1):
   forms.
 - `scripts/demo.sh` and `tests/host/probe_bsqlite_semantics.py` → exit 0.
 
+---
+
+## 9. Real-instance external trials (2026-12-23)
+
+Beyond loading schemas, real transaction paths from open-source applications were checked
+against real local instances, not just extracted SQL: read the app's transaction code, model
+it in a scenario and verify the repro on stock SQLite, then exercise the real HTTP/database
+path on a fresh local instance.
+
+- **Vaultwarden 1.38.0 and `testing` (`1.38.0-773d6fc4`):** confirmed a functional SQLite
+  transaction failure in the organization vault purge path (deferred `BEGIN` with a read
+  before the first write fails with "database is locked" under a concurrent writer; the
+  transaction rolls back cleanly). Filed publicly as
+  [dani-garcia/vaultwarden#8142](https://github.com/dani-garcia/vaultwarden/issues/8142).
+  A separate security-relevant finding was reproduced on the same images and submitted
+  privately to the maintainers; its details stay out of tracked docs until it is
+  acknowledged. One further candidate was excluded as out of scope under that project's
+  threat model and was not reported.
+- **Limitation found:** a SQL-only finding can be prevented in the real app by an in-process
+  mutex or single-writer queue that is invisible to bloodwitness. This is now stated in the
+  README limitations and the agent skill.
+- Trial scenarios, server logs, and report drafts stay in the gitignored `trials/`
+  directory. The kill/park rule was not triggered; external validation supports continuing
+  the plan.
+
