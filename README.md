@@ -383,24 +383,24 @@ Explicit non-goals:
 - Security or audit claims.
 - Crypto, TLS, or JWT (and no network calls or FFI in the tool).
 - Production claims or a production/security boundary.
-- "Jepsen" branding, and unqualified "exhaustive" or "SQLite-faithful" claims.
+- No "Jepsen" branding and no unqualified "exhaustive" or "SQLite-faithful" claims.
 
 ## Measured numbers
 
-Measured on the build host with the release binary from this tree. `bash scripts/measure.sh` runs the same measurements (medians over three separate invocations are shown below; individual runs vary by a few tenths of a millisecond). Timings include process startup where marked "wall"; "in-process" is the `timing` block in `--json`.
+Measured on the build host with the release binary from this tree. `bash scripts/measure.sh` runs the same measurements (medians over three separate invocations are shown below; individual runs vary, especially in-process timings on a shared machine). Timings include process startup where marked "wall"; "in-process" is the `timing` block in `--json`.
 
 | Metric | Measured value | How to reproduce |
 |---|---|---|
 | Platform | Linux x86_64, AMD Ryzen 7 8745HS (16 logical CPUs), Clang 23.1.5 | `uname -sm`; `lscpu`; `clang --version` |
 | Blood toolchain | `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)` | `blood --version` |
 | Stock SQLite (Python) | Python 3.14.10, `sqlite3` 3.54.1 | `python3 -c 'import sqlite3, sys; print(sys.version.split()[0], sqlite3.sqlite_version)'` |
-| Release binary size | 6,211,400 bytes (5.92 MiB) | `ls -l bloodwitness`; `scripts/measure.sh` |
-| Startup (`--version`) | median 0.74 ms wall (three runs: 0.62, 0.74, 0.83 ms) | `scripts/measure.sh`; `time ./bloodwitness --version` |
-| `check examples/booking.toml` | median 36.0 ms wall end-to-end (35.4, 36.0, 37.5 ms) including Python stock verification; median 3.03 ms in-process explorer time (2.81, 3.03, 3.44 ms) | `scripts/measure.sh`; `time ./bloodwitness check examples/booking.toml` |
-| `check examples/booking_fixed.toml` | median 9.5 ms wall (9.0, 9.5, 10.4 ms); median 7.62 ms in-process (6.86, 7.62, 8.33 ms) | `scripts/measure.sh` |
-| Schedules/sec | booking: median 1,981 in-process schedules/sec (1,743–2,138; 167/s wall including stock verification). booking_fixed: median 9,192 in-process schedules/sec (8,402–10,204; 7,405/s wall) | `scripts/measure.sh`; `timing.schedules_per_sec` in `--json` |
+| Release binary size | 6,213,256 bytes (5.93 MiB) | `ls -l bloodwitness`; `scripts/measure.sh` |
+| Startup (`--version`) | median 0.83 ms wall (three runs: 0.72, 0.83, 0.83 ms) | `scripts/measure.sh`; `time ./bloodwitness --version` |
+| `check examples/booking.toml` | median 35.3 ms wall end-to-end (33.2, 35.3, 35.5 ms) including Python stock verification; median 3.07 ms in-process explorer time (2.82, 3.07, 3.21 ms) | `scripts/measure.sh`; `time ./bloodwitness check examples/booking.toml` |
+| `check examples/booking_fixed.toml` | median 9.0 ms wall (8.6, 9.0, 9.9 ms); median 6.91 ms in-process (6.78, 6.91, 7.75 ms) | `scripts/measure.sh` |
+| Schedules/sec | booking: median 1,954 in-process schedules/sec (1,872–2,129; 170/s wall including stock verification). booking_fixed: median 10,138 in-process schedules/sec (9,035–10,332; 7,788/s wall) | `scripts/measure.sh`; `timing.schedules_per_sec` in `--json` |
 
-The shipped buggy booking check runs in about 36 ms end-to-end on this machine (the target was under 5 s), of which roughly 30 ms is spawning local Python to verify `repro.py` on stock SQLite. These are measurements on one machine, not general performance guarantees.
+The shipped buggy booking check runs in about 35 ms end-to-end on this machine (the target was under 5 s), of which roughly 30 ms is spawning local Python to verify `repro.py` on stock SQLite. In-process timing varies between runs on this shared machine (observed single-run ranges differ from the medians above). These are measurements on one machine, not general performance guarantees.
 
 ## Roadmap: remaining work (30 days)
 
