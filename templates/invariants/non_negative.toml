@@ -1,0 +1,33 @@
+# Invariant snippet: a numeric value must never go negative (balance / stock).
+#
+# Copy the active [[invariants]] table below into your scenario and replace the
+# placeholders. Comments above and below are ignored by TOML parsers.
+#
+# Placeholders:
+#   <table>         table to check (for example: accounts or inventory)
+#   <value_column>  numeric column that must stay >= 0 (for example: balance)
+#
+# Concrete balance example:
+#
+# [[invariants]]
+# id = "balance_non_negative"
+# description = "Account balances must never be negative."
+# sql = "SELECT count(*) FROM accounts WHERE balance < 0"
+# expected = 0
+#
+# Concrete stock example:
+#
+# [[invariants]]
+# id = "stock_non_negative"
+# description = "Inventory stock must never be negative."
+# sql = "SELECT count(*) FROM inventory WHERE stock < 0"
+# expected = 0
+#
+# Scalar form compares the first cell of the first row with `expected`; 0 violating
+# rows means the invariant holds.
+
+[[invariants]]
+id = "non_negative_value"
+description = "Placeholder: replace <table> and <value_column> so the value stays non-negative."
+sql = "SELECT count(*) FROM <table> WHERE <value_column> < 0"
+expected = 0

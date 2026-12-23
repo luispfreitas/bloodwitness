@@ -1,0 +1,33 @@
+# Invariant snippet: at most one owner per job (a claim or job is taken once).
+#
+# Copy the active [[invariants]] table below into your scenario and replace the
+# placeholders. Comments above and below are ignored by TOML parsers.
+#
+# Placeholders:
+#   <claims_table>  table holding claim rows (for example: claims)
+#   <job_column>    column identifying the job (for example: job_id)
+#
+# Concrete scalar example (counts jobs with more than one claim):
+#
+# [[invariants]]
+# id = "unique_claim"
+# description = "Each job may be claimed by at most one worker."
+# sql = "SELECT count(*) FROM (SELECT job_id FROM claims GROUP BY job_id HAVING count(*) > 1)"
+# expected = 0
+#
+# Same predicate in the `empty` form: any returned row is a violation.
+#
+# [[invariants]]
+# id = "unique_claim_empty"
+# description = "No job may appear in more than one claim row."
+# sql = "SELECT job_id FROM claims GROUP BY job_id HAVING count(*) > 1"
+# kind = "empty"
+#
+# If only active claims count, add a predicate inside both the inner SELECT and,
+# when needed, the outer query, for example: WHERE state = 'claimed'.
+
+[[invariants]]
+id = "unique_claim"
+description = "Placeholder: replace <claims_table> and <job_column> so each job is claimed once."
+sql = "SELECT count(*) FROM (SELECT <job_column> FROM <claims_table> GROUP BY <job_column> HAVING count(*) > 1)"
+expected = 0

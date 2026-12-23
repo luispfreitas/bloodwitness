@@ -1,8 +1,495 @@
 namespace initcmd
 
+/// A single SQL statement parsed from a trace together with its connection label.
+priv struct TraceStmt {
+    label: str,
+    sql: str,
+}
+
+/// Statements grouped by connection label, in first-seen label order.
+priv struct LabelGroup {
+    key: str,
+    display: str,
+    sqls: Vec<str>,
+}
+
 /// Convert a captured SQL trace (simple text or JSON) into a scenario TOML document.
+///
+/// Text traces contain one SQL statement per line:
+///   - an optional connection/transaction label prefix `Name:` (`T1:` / `T2:` are the
+///     documented labels; common short labels such as `A:`, `B:`, `conn1:`, `conn2:`
+///     are accepted too). A line without a label belongs to `T1`.
+///   - lines whose trimmed text starts with `--` or `#` are comments.
+///   - blank lines are ignored.
+///   - SQL is trimmed of surrounding whitespace and kept in order.
+///
+/// JSON traces are detected by the first non-whitespace character (`[` or `{`):
+///   - an array of objects: `[{"tx":"T1","sql":"..."}, ...]`. Label keys `tx`, `conn`,
+///     `t` (string or number) and SQL keys `sql`, `stmt`, `statement` are accepted.
+///   - an object wrapper: `{"statements":[...]}` with the same entry shape.
+///
+/// Template inference:
+///   - one label (or unlabeled/only `T1`): one template `tx` used by both `T1` and `T2`.
+///   - exactly two labels with identical ordered SQL: merged into one template `tx`
+///     with one instance per label.
+///   - two or more labels otherwise: one template per sanitized label (`t1`, `t2`, ...)
+///     and one instance per label, all in first-seen order.
+///
+/// The generated document uses an active harmless placeholder invariant (`SELECT 0`
+/// expected to be 0) and commented examples for real invariants.
 pub fn render_scenario(trace_text: str, name: str) -> str fails { model.Error } {
-    let _ = trace_text
-    let _ = name
-    fail .Message { msg: "init not implemented yet" }
+    let trimmed: str = trace_text.trim()
+    if trimmed.len() == 0 {
+        fail .Message { msg: "empty trace: provide at least one SQL statement" }
+    }
+    let first: u8 = trimmed.byte(0)
+    let stmts: Vec<TraceStmt> = if first == '[' || first == '{' {
+        parse_json_trace(trimmed)?
+    } else {
+        parse_text_trace(trace_text)?
+    }
+    if stmts.len() == 0 {
+        fail .Message { msg: "empty trace: no SQL statements found" }
+    }
+    let groups: Vec<LabelGroup> = group_statements(stmts)
+    emit_scenario(groups, name)?
+}
+
+// ---------------------------------------------------------------------------
+// Text trace parsing
+// ---------------------------------------------------------------------------
+
+priv fn is_label_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+/// Find a `Label:` prefix at the start of a trimmed line. A label is a non-empty run
+/// of ASCII alphanumeric/underscore/hyphen bytes immediately followed by `:`.
+priv fn find_label_colon(line: str) -> Option<u64> {
+    let n: u64 = line.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == ':' {
+            if i == 0 { return .None }
+            return .Some(i)
+        }
+        if !is_label_byte(b) { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_text_trace(text: str) -> Vec<TraceStmt> fails { model.Error } {
+    let out: Vec<TraceStmt> = Vec.new()
+    let lines: Vec<str> = text.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("--") || line.starts_with("#") { continue }
+        let label: str = "T1"
+        let sql: str = line.clone()
+        if find_label_colon(line) is .Some(pos) {
+            label = line[0..pos].clone()
+            sql = line[pos + 1u64..line.len()].trim()
+            if sql.len() == 0 {
+                fail .Message {
+                    msg: "trace line ${i + 1u64}: empty SQL statement after label `${label}`",
+                }
+            }
+        }
+        out.push(TraceStmt { label, sql })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON trace parsing
+// ---------------------------------------------------------------------------
+
+/// Look up the first present alias in an object value, returning an owned clone.
+priv fn json_field(v: std.json.Value, names: [str]) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                for name in names {
+                    if keys.get(i) == name {
+                        return .Some(values.get(i).clone())
+                    }
+                }
+            }
+            .None
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+priv fn parse_json_entry(v: std.json.Value, index: u64) -> TraceStmt fails { model.Error } {
+    if !(v is .Object { .. }) {
+        fail .Message {
+            msg: "JSON trace entry ${index}: expected an object with a SQL statement",
+        }
+    }
+    let sql_v: Option<std.json.Value> = json_field(v, ["sql", "stmt", "statement"])
+    let .Some(sv) = sql_v else {
+        fail .Message {
+            msg: "JSON trace entry ${index}: missing SQL field (expected \"sql\", \"stmt\", or \"statement\")",
+        }
+    }
+    let raw_sql: str = match sv {
+        .Str { value } => value,
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            fail .Message { msg: "JSON trace entry ${index}: SQL field must be a string" }
+        }
+    }
+    let sql: str = raw_sql.trim()
+    if sql.len() == 0 {
+        fail .Message { msg: "JSON trace entry ${index}: SQL statement is empty" }
+    }
+
+    let label: str = "T1"
+    let label_v: Option<std.json.Value> = json_field(v, ["tx", "conn", "t"])
+    if label_v is .Some(lv) {
+        let candidate: str = match lv {
+            .Str { value } => value.trim(),
+            .Number { value } => value.text.trim(),
+            .Null => "",
+            .Bool { .. } | .List { .. } | .Object { .. } => {
+                fail .Message { msg: "JSON trace entry ${index}: label must be a string or number" }
+            }
+        }
+        if candidate.len() > 0 { label = candidate }
+    }
+    TraceStmt { label, sql }
+}
+
+priv fn parse_json_trace(text: str) -> Vec<TraceStmt> fails { model.Error } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => {
+            let detail: str = e.format()
+            fail .Message { msg: "malformed JSON trace: ${detail}" }
+        }
+    }
+    let entries: Vec<std.json.Value> = Vec.new()
+    match root {
+        .List { items } => {
+            let n: u64 = items.len()
+            for i in 0..n {
+                entries.push(items.get(i).clone())
+            }
+        }
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let found: u64 = n
+            for i in 0..n {
+                if keys.get(i) == "statements" {
+                    found = i
+                    break
+                }
+            }
+            if found >= n {
+                fail .Message { msg: "JSON trace object must contain a \"statements\" array" }
+            }
+            let sv: std.json.Value = values.get(found).clone()
+            match sv {
+                .List { items } => {
+                    let count: u64 = items.len()
+                    for i in 0..count {
+                        entries.push(items.get(i).clone())
+                    }
+                }
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                    fail .Message { msg: "JSON trace \"statements\" must be an array" }
+                }
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {
+            fail .Message {
+                msg: "JSON trace must be an array of statements or an object with \"statements\": [...]",
+            }
+        }
+    }
+    if entries.len() == 0 {
+        fail .Message { msg: "empty trace: JSON trace contains no statements" }
+    }
+    let out: Vec<TraceStmt> = Vec.new()
+    let idx: u64 = 0
+    for entry in entries {
+        out.push(parse_json_entry(entry, idx)?)
+        idx += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Grouping and template inference
+// ---------------------------------------------------------------------------
+
+priv fn group_statements(stmts: Vec<TraceStmt>) -> Vec<LabelGroup> {
+    let groups: Vec<LabelGroup> = Vec.new()
+    for st in stmts {
+        let display: str = st.label.trim()
+        let key: str = std.text.ascii_lower_str(display)
+        let found: Option<u64> = .None
+        for i in 0..groups.len() {
+            if groups[i].key == key { found = .Some(i) }
+        }
+        if found is .Some(i) {
+            groups[i].sqls.push(st.sql.clone())
+        } else {
+            let sqls: Vec<str> = Vec.new()
+            sqls.push(st.sql.clone())
+            groups.push(LabelGroup { key: key.clone(), display: display.clone(), sqls })
+        }
+    }
+    groups
+}
+
+priv fn same_sqls(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Lowercase ASCII identifier: keep `[a-z0-9_]`, collapse other runs to `_`, trim
+/// trailing `_`, and use `fallback` when empty. With `prefix_digit`, a leading digit
+/// is prefixed with `t` so template names start with a letter.
+priv fn sanitize_id(raw: str, fallback: str, prefix_digit: bool) -> str {
+    let t: str = raw.trim()
+    let bytes: [u8] = t
+    let out: str = ""
+    let last_under: bool = false
+    for i in 0..bytes.len() {
+        let c: u8 = std.text.ascii_lower(bytes[i])
+        let keep: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if keep {
+            if c == '_' && last_under {
+                // collapse duplicate underscores
+            } else {
+                out.push(std.text.from_scalar(c.to_u32()))
+                last_under = c == '_'
+            }
+        } else if !last_under && out.len() > 0 {
+            out.push("_")
+            last_under = true
+        }
+    }
+    let end: u64 = out.len()
+    while end > 0 && out.byte(end - 1u64) == '_' {
+        end -= 1u64
+    }
+    let final: str = if end < out.len() { out[0..end].clone() } else { out }
+    if final.len() == 0 { return fallback.clone() }
+    if prefix_digit && std.text.is_ascii_digit(final.byte(0)) {
+        let prefixed: str = "t"
+        prefixed.push(final)
+        return prefixed
+    }
+    final
+}
+
+priv fn unique_name(base: str, used: Vec<str>) -> str {
+    if !used.contains(base) { return base.clone() }
+    loop (k: u64 = 2) {
+        let cand: str = "${base}_${k}"
+        if !used.contains(cand) { break cand }
+        continue(k + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML emission
+// ---------------------------------------------------------------------------
+
+/// Quote a string as a TOML basic string, escaping backslash, quote, newlines,
+/// tabs, other C0 control bytes, and DEL. Valid UTF-8 bytes pass through intact.
+priv fn toml_quote(s: str) -> str {
+    let out: str = "\""
+    let n: u64 = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let hex: str = "0123456789abcdef"
+    while i < n {
+        let b: u8 = s.byte(i)
+        let needs: bool = b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t'
+            || b == 0x08u8 || b == 0x0cu8 || b < 0x20u8 || b == 0x7fu8
+        if needs {
+            if i > start { out.push(s[start..i].clone()) }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else if b == 0x08u8 {
+                out.push("\\b")
+            } else if b == 0x0cu8 {
+                out.push("\\f")
+            } else {
+                let hi: u64 = b.to_u64() >> 4u64
+                let lo: u64 = b.to_u64() & 15u64
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1u64].clone())
+                out.push(hex[lo..lo + 1u64].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n { out.push(s[start..n].clone()) }
+    out.push("\"")
+    out
+}
+
+priv fn push_template(mut out: str, tname: str, sqls: Vec<str>) {
+    out.push("[[templates]]\n")
+    out.push("name = ${toml_quote(tname)}\n")
+    out.push("steps = [\n")
+    for j in 0..sqls.len() {
+        let id: str = "s${j}"
+        out.push("  { id = ${toml_quote(id)}, sql = ${toml_quote(sqls[j])} },\n")
+    }
+    out.push("]\n\n")
+}
+
+priv fn push_instance(mut out: str, iname: str, tname: str) {
+    out.push("[[instances]]\n")
+    out.push("name = ${toml_quote(iname)}\n")
+    out.push("template = ${toml_quote(tname)}\n\n")
+}
+
+priv fn emit_scenario(groups: Vec<LabelGroup>, name: str) -> str fails { model.Error } {
+    if groups.len() == 0 {
+        fail .Message { msg: "empty trace: no SQL statements found" }
+    }
+    let total_stmts: u64 = 0
+    for g in groups {
+        if g.sqls.len() == 0 {
+            fail .Message { msg: "trace label `${g.display}` has no SQL statements" }
+        }
+        if g.sqls.len() > 16u64 {
+            fail .Message {
+                msg: "trace label `${g.display}` has ${g.sqls.len()} statements; a scenario template allows at most 16 steps",
+            }
+        }
+        total_stmts += g.sqls.len()
+    }
+
+    let single: bool = groups.len() == 1
+    let merged: bool = if groups.len() == 2 {
+        same_sqls(groups[0].sqls, groups[1].sqls)
+    } else {
+        false
+    }
+    let instance_count: u64 = if single || merged { 2u64 } else { groups.len() }
+    let total_depth: u64 = 0
+    if single || merged {
+        total_depth = groups[0].sqls.len() * 2u64
+    } else {
+        for g in groups {
+            total_depth += g.sqls.len()
+        }
+    }
+    if total_depth > 24u64 {
+        fail .Message {
+            msg: "trace expands to ${total_depth} total steps across instances, exceeding the scenario max_depth limit of 24; shorten the trace or split it",
+        }
+    }
+    let max_depth: u64 = if total_depth > 16u64 { total_depth } else { 16u64 }
+
+    let tnames: Vec<str> = Vec.new()
+    if single || merged {
+        tnames.push("tx")
+    } else {
+        let used: Vec<str> = Vec.new()
+        for g in groups {
+            let base: str = sanitize_id(g.display, "tx", true)
+            let tname: str = unique_name(base, used)
+            used.push(tname.clone())
+            tnames.push(tname)
+        }
+    }
+
+    let sc_name: str = sanitize_id(name, "trace", false)
+    let desc: str = "Generated from a SQL trace (${total_stmts} statements across ${instance_count} instances via ${groups.len()} template(s)); edit the TODO schema, data, and invariant placeholders before checking."
+
+    let out: str = ""
+    out.push("# bloodwitness scenario generated from a trace by `bloodwitness init`.\n")
+    out.push("# Review schema, data, templates, and invariants before running `bloodwitness check`.\n\n")
+    out.push("version = 1\n")
+    out.push("name = ${toml_quote(sc_name)}\n")
+    out.push("description = ${toml_quote(desc)}\n\n")
+
+    out.push("schema = \"\"\"\n")
+    out.push("-- TODO: replace with your SQLite schema (CREATE TABLE / CREATE INDEX statements).\n")
+    out.push("-- Example: CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL);\n")
+    out.push("\"\"\"\n\n")
+
+    out.push("data = \"\"\"\n")
+    out.push("-- TODO: replace with seed INSERT statements, or leave comment-only for no seed data.\n")
+    out.push("\"\"\"\n\n")
+
+    if single || merged {
+        push_template(mut out, tnames[0], groups[0].sqls)
+        if single {
+            push_instance(mut out, "T1", tnames[0])
+            push_instance(mut out, "T2", tnames[0])
+        } else {
+            push_instance(mut out, groups[0].display, tnames[0])
+            push_instance(mut out, groups[1].display, tnames[0])
+        }
+    } else {
+        for i in 0..groups.len() {
+            push_template(mut out, tnames[i], groups[i].sqls)
+        }
+        for i in 0..groups.len() {
+            push_instance(mut out, groups[i].display, tnames[i])
+        }
+    }
+
+    out.push("# Active placeholder invariant: harmless (SELECT 0 = 0) so the generated\n")
+    out.push("# scenario parses and does not falsely fail. Replace it with a real check.\n")
+    out.push("[[invariants]]\n")
+    out.push("id = \"placeholder\"\n")
+    out.push("description = \"Placeholder invariant (SELECT 0 = 0); replace with a real application invariant.\"\n")
+    out.push("sql = \"SELECT 0\"\n")
+    out.push("expected = 0\n\n")
+
+    out.push("# Commented invariant examples (uncomment, rename ids, replace <placeholders>):\n")
+    out.push("#\n")
+    out.push("# # Duplicate / overlapping group check:\n")
+    out.push("# [[invariants]]\n")
+    out.push("# id = \"no_duplicates\"\n")
+    out.push("# description = \"No duplicate rows per group.\"\n")
+    out.push("# sql = \"SELECT count(*) FROM (SELECT <group_cols> FROM <table> GROUP BY <group_cols> HAVING count(*) > 1)\"\n")
+    out.push("# expected = 0\n")
+    out.push("#\n")
+    out.push("# # Value non-negative check (balance / stock):\n")
+    out.push("# [[invariants]]\n")
+    out.push("# id = \"non_negative_value\"\n")
+    out.push("# description = \"Numeric values must never be negative.\"\n")
+    out.push("# sql = \"SELECT count(*) FROM <table> WHERE <value_column> < 0\"\n")
+    out.push("# expected = 0\n")
+    out.push("#\n")
+    out.push("# # Balance / total preserved check:\n")
+    out.push("# [[invariants]]\n")
+    out.push("# id = \"balance_preserved\"\n")
+    out.push("# description = \"Total balance must equal the seeded total.\"\n")
+    out.push("# sql = \"SELECT (SELECT coalesce(sum(balance), 0) FROM <accounts_table>) - <seeded_total>\"\n")
+    out.push("# expected = 0\n\n")
+
+    out.push("[limits]\n")
+    out.push("max_schedules = 1000\n")
+    out.push("max_depth = ${max_depth}\n")
+    out
 }

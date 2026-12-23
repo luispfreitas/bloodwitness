@@ -1,0 +1,33 @@
+# Invariant snippet: no duplicate rows within a group (and no overlapping ranges).
+#
+# Copy the active [[invariants]] table below into your scenario and replace the
+# placeholders. Comments above and below are ignored by TOML parsers.
+#
+# Placeholders:
+#   <table>       table to check (for example: bookings)
+#   <group_cols>  comma-separated columns forming the key (for example: room, day)
+#
+# Concrete no-duplicate example (one booking per room per day):
+#
+# [[invariants]]
+# id = "no_double_booking"
+# description = "A room can have at most one booking per day."
+# sql = "SELECT count(*) FROM (SELECT room, day FROM bookings GROUP BY room, day HAVING count(*) > 1)"
+# expected = 0
+#
+# Concrete no-overlap example (half-open time ranges [start_at, end_at) per room):
+#
+# [[invariants]]
+# id = "no_overlapping_bookings"
+# description = "No two bookings for the same room overlap in time."
+# sql = "SELECT count(*) FROM bookings a JOIN bookings b ON a.room = b.room AND a.id < b.id AND a.start_at < b.end_at AND b.start_at < a.end_at"
+# expected = 0
+#
+# Scalar form compares the first cell of the first row with `expected`; 0 means no
+# violating groups or overlapping pairs.
+
+[[invariants]]
+id = "no_duplicate_group"
+description = "Placeholder: replace <table> and <group_cols> so each group has at most one row."
+sql = "SELECT count(*) FROM (SELECT <group_cols> FROM <table> GROUP BY <group_cols> HAVING count(*) > 1)"
+expected = 0

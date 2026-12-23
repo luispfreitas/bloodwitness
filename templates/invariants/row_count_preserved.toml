@@ -1,0 +1,33 @@
+# Invariant snippet: a transaction must not change the row count of a table.
+#
+# Copy the active [[invariants]] table below into your scenario and replace the
+# placeholders. Comments above and below are ignored by TOML parsers.
+#
+# Placeholders:
+#   <table>           table whose row count must stay fixed
+#   <expected_count>  the seeded row count (a non-negative integer literal)
+#
+# Concrete example (two seeded accounts; total page count must stay 3):
+#
+# [[invariants]]
+# id = "accounts_row_count_preserved"
+# description = "Transfers must not create or delete accounts."
+# sql = "SELECT (SELECT count(*) FROM accounts) - 2"
+# expected = 0
+#
+# Equivalent direct form:
+#
+# [[invariants]]
+# id = "pages_row_count_preserved"
+# description = "The page table must still contain exactly three rows."
+# sql = "SELECT count(*) FROM pages"
+# expected = 3
+#
+# Scalar form compares the first cell of the first row with `expected`; the
+# subtraction form yields 0 when the count matches and a nonzero difference otherwise.
+
+[[invariants]]
+id = "row_count_preserved"
+description = "Placeholder: replace <table> and <expected_count> with the seeded row count."
+sql = "SELECT (SELECT count(*) FROM <table>) - <expected_count>"
+expected = 0
