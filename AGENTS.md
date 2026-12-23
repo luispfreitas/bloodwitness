@@ -6,15 +6,14 @@ The coordination contract for scenario format, engine semantics, explorer, repro
 
 ## Environment and commands
 
-On the build machine the pinned toolchain lives under `/tmp/opencode/blood-spike/home`:
+Install Blood 0.0.19 as described in `README.md`, then:
 
 ```sh
-export HOME=/tmp/opencode/blood-spike/home
-export PATH=/tmp/opencode/blood-spike/home/.blood/bin:$PATH
+export PATH="$HOME/.blood/bin:$PATH"
 blood --version   # expect: blood 0.0.19 (#...)
 ```
 
-Elsewhere, install Blood 0.0.19 (see `README.md`) and keep the same pin (`toolchain: "0.0.19"` in `package.blood`; `package.lock` pins `toml` and `bsqlite`). Do not bump the toolchain or dependencies casually.
+Keep the pin (`toolchain: "0.0.19"` in `package.blood`; `package.lock` pins `toml` and `bsqlite`). Do not bump the toolchain or dependencies casually.
 
 | Command | Purpose |
 |---|---|
@@ -23,6 +22,7 @@ Elsewhere, install Blood 0.0.19 (see `README.md`) and keep the same pin (`toolch
 | `blood test` | Run Blood tests (sibling `*_tests.blood` plus 1-hop callers). Focused: `blood test src/explore.blood` or `blood test -k NAME`. Exits **2** when a target matches zero tests. |
 | `blood build --release` | Builds the release binary to `./bloodwitness` in the repo root (gitignored); use `-o PATH` to override. |
 | `python3 tests/host/run_host_tests.py` | Host Python tests against stock `sqlite3` (runs all `tests/host/test_*.py`; needs built `./bloodwitness` or `BLOODWITNESS_BIN`). Individual files also run directly (e.g. `python3 tests/host/test_stock_repro.py`). |
+| `BLOODWITNESS_FUZZ=2000 python3 tests/host/test_differential.py` | Compare the engine with stock SQLite on more random scenarios (default 150). Run it after any change to `src/engine.blood` or `src/explore.blood`. |
 | `python3 repro.py` | Run a generated repro: exit 1 = bug reproduced, 0 = no violation, 2 = `BLOODWITNESS_REPRO_ERROR:` (SQLite error). |
 | `./bloodwitness check examples/booking.toml` | Canonical demo check: verified finding, exit 1. |
 | `./bloodwitness check examples/booking_fixed.toml` | Canonical fixed check: clean, exit 0. |
@@ -34,34 +34,35 @@ Native builds need Clang 16+ (`$BLOOD_CC` overrides the compiler). Blood's prebu
 | Path | Responsibility |
 |---|---|
 | `src/model.blood` | Shared types: `Error`, `Scenario`, `Action`, `TraceEvent`, `EvalOutcome` (`Completed`, `LockWait`, `StaleSnapshot`, `TxFailed`), `SerialFailure`, `Finding`, `CheckReport`. |
-| `src/scenario.blood` | `scenario.parse(text)` / `scenario.load(path)`: strict TOML parsing and validation (version 1, exactly 2 instances, ≥1 invariant, guards, limits, unknown-key rejection, specific error messages). |
-| `src/engine.blood` | `create_template(s)`: builds the seeded WAL template DB in ambient `Fs` (MemFs in CLI) at `/bw-template.db`, runs `PRAGMA wal_checkpoint(TRUNCATE)` before closing (bsqlite `Database.close` does not checkpoint), and returns self-contained main-file bytes. `evaluate_plan(s, template, plan, run_id)`: runs a plan on two fresh writer connections at `/bw-run-<run_id>.db`, classifies `.Busy`/`.Constraint`/errors, treats `PRAGMA` steps as `exec` (rows discarded), tracks transaction state, evaluates invariants at quiescence. |
+| `src/scenario.blood` | `scenario.parse(text)` / `scenario.load(path)`: strict TOML parsing and validation (version 1, exactly 2 instances, ≥1 invariant, guards, step params, `[connection]`, limits, unknown-key rejection, specific error messages). |
+| `src/engine.blood` | `create_template(s)`: builds the seeded WAL template DB in ambient `Fs` (MemFs in CLI) at `/bw-template.db`, runs `PRAGMA wal_checkpoint(TRUNCATE)` before closing (bsqlite `Database.close` does not checkpoint), and returns self-contained main-file bytes. `evaluate_plan(s, template, plan, run_id)`: runs a plan on two fresh writer connections at `/bw-run-<run_id>.db`, classifies `.Busy`/`.Constraint`/errors, treats `PRAGMA` steps as `exec` (rows discarded), tracks transaction state, holds a deferred `BEGIN` back until the connection's next statement, evaluates invariants at quiescence. |
 | `src/explore.blood` | `run_check(s, max_schedules_override)`: serial oracle (each instance alone + both serial orders), bounded enumeration of canonical interleavings, greedy shrink of the first failing plan, report fields. |
 | `src/repro.blood` | `replay_token(plan)` / `parse_token(token)`: strict deterministic `bw1:` token. `emit_python(s, plan, expected_ids)`: standalone stdlib Python repro. `stock_verify(source, probe_path, ...)`: write the probe (CLI uses `.blood/verify.py`), run Python with bounded timeout, verify exit 1 + marker. |
 | `src/init.blood` | `initcmd.render_scenario(trace_text, name)`: text/JSON trace → parseable scenario TOML with inferred templates and placeholder invariant. |
 | `src/report.blood` | Text and JSON report rendering; error JSON; JSON escaping (backslash, quote, control chars, newlines). |
 | `src/main.blood` | CLI entry and exit codes (`check`, `replay`, `init`, help/version). |
 | `src/*_tests.blood` | Blood tests colocated with their modules; use `provide { std.sys.MemFs }` where DB/Fs is needed. |
-| `examples/` | Canonical `booking.toml` / `booking_fixed.toml`; `oversell*`, `ledger*`, `job_queue*`, `stale_snapshot.toml`. |
+| `examples/` | Canonical `booking.toml` / `booking_fixed.toml`; `oversell*`, `ledger*`, `job_queue*`, `lost_update*`, `stale_snapshot.toml`. |
 | `templates/invariants/` | Copy-paste invariant TOML snippets (`no_overlap.toml`, `non_negative.toml`, `row_count_preserved.toml`, `unique_claim.toml`). |
-| `tests/host/` | Python host tests: stock-`sqlite3` evidence, bsqlite probes, verification checks. |
+| `tests/host/` | Python host tests: stock-`sqlite3` evidence, engine-vs-stock differential tests, bsqlite probes, verification checks. |
 | `scripts/` | Demo script (if present) and sample traces (`scripts/fixtures/trace.txt`, `trace.json`). |
 | `docs/` | `DESIGN.md` (contract), `BSQLITE-NOTES.md` (bsqlite subset/probe notes), `VERIFICATION.md` (verification report). |
 | `package.blood`, `package.lock` | Package manifest (toolchain pin, `toml` and `bsqlite` deps with caps) and lock. |
 | `skills/bloodwitness/SKILL.md` | Short agent-skill snippet for using the CLI in other projects. |
 | `.github/workflows/ci.yml` | Example CI workflow (no publishing; uses Blood's `setup-blood` action). |
 
-Pipeline (CLI `check`): `scenario.load` → (inside `provide { std.sys.MemFs }`) `engine.create_template` → serial oracle → bounded interleavings → greedy shrink → `repro.emit_python` → `repro.stock_verify` via local Python → only if verified, write `--repro` path and report finding (exit 1); otherwise `unverified` (exit 2). Clean results are `clean` or `bounded_clean` (exit 0). Serial-oracle failures are `serial_bug` (exit 2).
+Pipeline (CLI `check`): `scenario.load` → (inside `provide { std.sys.MemFs }`) `engine.create_template` → serial oracle → bounded interleavings → greedy shrink → `repro.emit_python` → `repro.stock_verify` via local Python → only if verified, write `--repro` path and report finding (exit 1); otherwise `unverified` (exit 2). Clean results are `clean`, `bounded_clean`, or `stale_aborts` (exit 0). Serial-oracle failures are `serial_bug` (exit 2).
 
 ## Scenario format essentials
 
 Authoritative rules: [`docs/DESIGN.md`](docs/DESIGN.md) §1. In brief:
 
 - `version = 1`; `name` non-empty; optional `description`; `schema` DDL; optional `data` seed SQL.
-- `[[templates]]`: `name` + `steps` (1..=16 steps; total steps over both instances ≤ `max_depth`). Each step has `sql` (exactly one statement; trailing `;` OK, internal `;` outside quotes rejected), optional `id` (default `s<n>`), optional `save` (only on `SELECT`/`WITH`/`VALUES` steps), optional integer `when = { var, op, value }` with `op` in `eq/ne/lt/le/gt/ge` (default `eq`; an undefined variable makes the guard false).
-- `save` stores the first cell of the first row as an `i64` (non-integer/NULL/no row is a runtime scenario error); variables are per-instance.
-- `[[instances]]`: exactly 2 entries, each `name`, `template`, optional `params` (TOML-authored values are int/str; TOML has no null literal). Only positional `?` placeholders are supported; a step with `k` placeholders binds the first `k` params; fewer params than placeholders is a validation error. No `?NNN` or named parameters.
+- `[[templates]]`: `name` + `steps` (1..=16 steps; total steps over both instances ≤ `max_depth`). Each step has `sql` (exactly one statement; trailing `;` OK, internal `;` outside quotes rejected), optional `id` (default `s<n>`), optional `save` (only on `SELECT`/`WITH`/`VALUES` steps), optional `params` (one entry per `?`: a literal, `{ param = <index> }`, or `{ var = "<saved>" }`), optional `when = { var, op, value }` with `op` in `eq/ne/lt/le/gt/ge` (default `eq`) or `is_null`/`not_null` (no value). An undefined variable makes the guard false, and skips a step that binds it.
+- `save` stores the first cell of the first row: integer, text, or NULL (no row is NULL; REAL/BLOB is a runtime scenario error). Variables are per-instance.
+- `[[instances]]`: exactly 2 entries, each `name`, `template`, optional `params` (TOML-authored values are int/str; TOML has no null literal). Only positional `?` placeholders are supported; a step without its own `params` binds the first `k` instance params to its `k` placeholders; fewer params than placeholders is a validation error. No `?NNN` or named parameters.
 - `[[invariants]]`: at least one; `id`, optional `description`, `sql` (single `SELECT`/`WITH`/`VALUES` query), and either scalar `expected` (int/str; TOML has no null literal; floats/bools rejected; first cell of first row must equal it) or `kind = "empty"` (query must return zero rows; `expected` absent). All invariants are evaluated at quiescence; all failures are reported.
+- `[connection]`: `foreign_keys` (default false; `PRAGMA foreign_keys` in `schema`/`data` is rejected without it) and `on_stale_snapshot` = `report` (default) / `retry` / `fail`.
 - `[limits]`: `max_schedules` default 1000 (> 0, capped at 100000), `max_depth` default 16 (2..=24). Both instances' total steps must be ≤ `max_depth`.
 - Unknown keys at any level are rejected. Unsupported SQL is diagnosed at setup/execution time, never skipped silently.
 
@@ -72,20 +73,22 @@ Authoritative rules: [`docs/DESIGN.md`](docs/DESIGN.md) §1. In brief:
 3. **Claim wording is part of the product.** Say "bounded schedule exploration (N of M interleavings, depth d)" and "reproduces on stock SQLite 3.x". Never claim proofs, exhaustive correctness, "SQLite-faithful", or "Jepsen"-style results. Text and JSON must clearly say **BOUNDED** when the schedule cap is hit (exit stays 0). Clean means "no invariant violation in the explored schedules".
 4. **Lock-wait vs. stale snapshot classification.** bsqlite exposes only one `.Busy` variant without extended error codes, so classification is explicit and heuristic:
    - Other connection holds `writer_conn` and this step hits `.Busy` (e.g. contended `BEGIN IMMEDIATE`, autocommit write) → `EvalOutcome.LockWait`; the explorer folds this candidate into the equivalent post-commit order. This models busy-wait/retry; a bare `busy_timeout=0` app would instead see a `database is locked` error.
-   - This connection is inside an explicit transaction with `has_read && !has_write` and a write or `COMMIT` hits `.Busy` → best-effort `ROLLBACK`, `EvalOutcome.StaleSnapshot` (terminal; counted in `stale_snapshots`; **not** a finding).
+   - This connection is inside an explicit transaction with `has_read && !has_write` and a write or `COMMIT` hits `.Busy` → best-effort `ROLLBACK`, `EvalOutcome.StaleSnapshot` (terminal; counted in `stale_snapshots`). With `on_stale_snapshot = "report"` the status is `stale_aborts` (exit 0), with `retry` it is only counted, and with `fail` the first abort becomes the finding `sqlite_busy_snapshot`, stock-verified like any other. Never print a plain CLEAN for a `report` scenario with aborts.
+   - SQLite takes a deferred transaction's snapshot at the first statement that uses the database; bsqlite 0.0.19 takes it at `BEGIN`. Keep the held-back `BEGIN` (`flush_begin`) unless a newer bsqlite fixes this and the differential tests pass without it.
    - Any other `.Busy` (e.g. untracked contended `BEGIN IMMEDIATE`) → `LockWait`.
    - `.Constraint` → best-effort rollback if in a transaction, `EvalOutcome.TxFailed` with a concise reason. Any other bsqlite error (`.Sql`, `.Unsupported`, `.Usage`, `.Transaction`, `.Io`, `.Corrupt`, `.Mismatch`, `.IntegerOverflow`, `.ResourceLimit`, `.NotFound`, ...) is a fatal `model.Error` naming the instance, step id, and `bsqlite.error_text`; never silently skip unsupported SQL.
+   - `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` steps, and `PRAGMA` inside a transaction, are fatal errors that name the rewrite: bsqlite 0.0.19 differs from SQLite there and the result could be a false clean (`docs/BSQLITE-NOTES.md` §13).
    - Never evaluate invariants for `LockWait`, `StaleSnapshot`, `TxFailed`, or uncommitted state. If either connection is still in a transaction after all actions, roll back both and return `TxFailed` with reason `"uncommitted transaction at end of schedule"`.
    - A finding is a `Completed` schedule with non-empty violations. Invariants are evaluated on a fresh read connection after both writer connections are closed/committed.
 5. **MemFs for scratch databases; close linear handles.** All template and run DB files (`/bw-template.db`, `/bw-run-<run_id>.db`) must live in the ambient `Fs`; in the CLI wrap template + exploration in `provide { std.sys.MemFs }` so no scratch files land in the project directory. Only scenario input, `.blood/verify.py`, and the verified repro path use host Fs. bsqlite `Database` handles are linear: close/consume both connections on every path (including errors and early returns); never leak a live handle. `run_id` must be unique across serial oracle + exploration + shrink within one Fs.
 6. **No network, crypto, TLS, JWT, or FFI.** Do not add dependencies or capabilities without a contract change. The tool uses `std` plus pinned `toml` and `bsqlite` (`caps: [.Clock, .Fs, .Stdio]`). Stock verification is local only: it runs the local Python interpreter on the generated probe; no network. The emitted repro uses only the Python standard library (`sqlite3`, `tempfile`, ...), no shell, no third-party modules.
 7. **Determinism and output discipline.** Exploration order, shrink order, replay token, and emitted Python must be deterministic. `--json` stdout is exactly one valid JSON object and nothing else; diagnostics and errors go to stderr. Exit codes: `0` clean (even when bounded; also `init`/help/version success), `1` verified finding or reproduced token, `2` usage/scenario/parse/IO/runtime/unsupported SQL/serial bug/unverified/not-reproduced. Missing Python interpreter is a `model.Error` with a clear "install Python 3 or pass --python" message (exit 2).
-8. **Shrink contract.** Greedy removal of actions only; accept a candidate iff replay is `Completed` and its first violation id equals the current best's first violation id (not merely "any violation"). Count each replay in `shrink_replays`; do not count initial exploration. Keep `initial_actions`/`final_actions`. Open-transaction and undefined-guard rules prevent shrinking away `COMMIT` or the read feeding a skip. Only the first failing invariant is tied to the minimal schedule; record/emit all failed invariants of the final schedule. `repro.py` checks all invariants, and stock verification requires the expected id marker.
+8. **Shrink contract.** Greedy removal of actions only; accept a candidate iff replay is `Completed`, its first violation id equals the current best's first violation id (not merely "any violation"), and the remaining steps pass the serial oracle. An error during a shrink replay rejects the candidate. Count each candidate in `shrink_replays`; do not count its serial checks or the initial exploration. Keep `initial_actions`/`final_actions`. Open-transaction and undefined-guard rules prevent shrinking away `COMMIT` or the read feeding a skip. Only the first failing invariant is tied to the minimal schedule; record/emit all failed invariants of the final schedule. `repro.py` checks all invariants, and stock verification requires the expected id marker.
 9. **Ownership.** Stay inside the files you own (module ownership map in `docs/DESIGN.md` §6). Do not edit other agents' modules, examples, or docs unless your task explicitly owns them. Work in your assigned git worktree and commit only your files.
 
 ## Blood 0.0.19 conventions and pitfalls
 
-Read `/tmp/opencode/blood/skills/blood/SKILL.md` (or the installed `blood` skill/docs) before writing Blood. The traps that bite most in this repo:
+Read the `blood` skill or docs that ship with the toolchain before writing Blood. The traps that bite most in this repo:
 
 - **Bindings are mutable by default.** Write `let i: u64 = 0` and `i += 1`; there is no `let mut`. Use stateful `loop (i: u64 = 0) { ... continue(i + 1) }`, not recursion.
 - **Signature order.** `fn f(...) -> U needs { S } fails { E }` — `needs`/`fails` come **after** the return type. `fail .Message { msg: "..." }` picks the variant named in `fails`.
@@ -102,7 +105,7 @@ Read `/tmp/opencode/blood/skills/blood/SKILL.md` (or the installed `blood` skill
 ## Testing
 
 - **Blood tests:** cover parsing/validation, engine classification (`Completed`, `LockWait`, `StaleSnapshot`, `TxFailed`), serial oracle vs. concurrency findings, bounded caps, shrink, token round-trips, emitted Python, `init`, report/JSON escaping, and CLI argument/exit-code behavior. Keep tests deterministic and reasonably fast. Run focused (`blood test src/<module>.blood`) while editing, and full `blood test` before handing off.
-- **Host tests:** under `tests/host/`, using Python 3.11+ (`tomllib`) and stock `sqlite3`. They prove bundled scenarios reproduce on stock SQLite, check fixed scenarios stay clean (including lock behavior), and exercise generated `repro.py` files. Run `python3 tests/host/run_host_tests.py` after `blood build --release` (`test_examples.py` looks for `./bloodwitness` or `BLOODWITNESS_BIN`; `test_stock_repro.py` is standalone), or run an individual file directly. Tests must not need network access.
+- **Host tests:** under `tests/host/`, using Python 3.11+ (`tomllib`) and stock `sqlite3`. They prove bundled scenarios reproduce on stock SQLite, check fixed scenarios stay clean (including lock behavior), and exercise generated `repro.py` files. Run `python3 tests/host/run_host_tests.py` after `blood build --release` (`test_examples.py` and `test_differential.py` look for `./bloodwitness` or `BLOODWITNESS_BIN`; `test_stock_repro.py` is standalone), or run an individual file directly. Tests must not need network access.
 - **CI example:** `.github/workflows/ci.yml` runs Blood checks/tests/build, host tests, and example checks; it is an example and was not executed when written.
 
 ## Definition of done

@@ -6,6 +6,8 @@
 
 > **EXECUTION STATUS: VERIFIED ON MERGED TREE (2026-12-23) — PASS.**
 >
+> This report describes v0.1 as of `5dda4dc`. §8 lists what changed since.
+>
 > The integrated tree was merged into this worktree from `main` (`54521fb`, with the
 > docs-only README refresh `c38a2d0`), the release binary was rebuilt with
 > `blood build --release`, and the harness was re-run. **Final harness result:
@@ -26,15 +28,14 @@ Nothing outside these files (and optional `tests/host/test_verify_*` helpers) wa
 
 ```sh
 # From the integrated worktree root:
-export HOME=/tmp/opencode/blood-spike/home
-export PATH=/tmp/opencode/blood-spike/home/.blood/bin:$PATH
+export PATH="$HOME/.blood/bin:$PATH"
 
 blood check
 blood lint
 blood test
 blood build --release                     # produces ./bloodwitness
 
-# Host verification harness (stdlib only, no network, temp dirs under /tmp/opencode):
+# Host verification harness (stdlib only, no network, scratch files in the system temp dir):
 python3 tests/host/test_verify_bloodwitness.py
 # or point at a binary elsewhere:
 BLOODWITNESS_BIN=/path/to/bloodwitness python3 tests/host/test_verify_bloodwitness.py
@@ -620,3 +621,42 @@ The verifier evidence in §6 above was collected in its worktree on the same pro
 → success; `python3 tests/host/test_verify_bloodwitness.py` → **26 passed, 0 failed, 1 skipped**
 (optional slow timeout only); `BLOODWITNESS_RUN_SLOW=1 python3 tests/host/test_verify_bloodwitness.py`
 → **27 passed, 0 failed, 0 skipped**. All checklist rows in §1 are PASS with evidence in §6.
+
+---
+
+## 8. Changes after this report (2026-12-23)
+
+Sections 1 to 7 record the original v0.1 verification and were not rewritten. These rows no
+longer describe the current behavior; `docs/DESIGN.md` does.
+
+| Rows | Now |
+|---|---|
+| SCN-06/07/08/09, ADV-25 | Steps take a `params` list. `save` stores an integer, text, or NULL, and no row is NULL. Guards compare text and have `is_null`/`not_null`. Numbered and named placeholders are rejected. |
+| ENG-03/04 | A deferred `BEGIN` takes its snapshot at the first statement that uses the database. Savepoints, and `PRAGMA` inside a transaction, are rejected. |
+| EXP-05 | A shrunk plan must also pass the serial oracle. An error during a shrink replay rejects the candidate. |
+| REAL-04, ADV-07, HON-04, §2.4 | A scenario with stale-snapshot aborts has the status `stale_aborts` (exit 0), not `clean`. With `on_stale_snapshot = "fail"` it is a stock-verified finding. |
+| CLI-06 | JSON adds `model.foreign_keys`, `model.on_stale_snapshot`, and `exploration.completed_schedules`. |
+
+Defects found in v0.1 while making these changes, all fixed and covered by tests:
+
+- With `PRAGMA foreign_keys=ON` in `schema`, foreign keys were not enforced on the instance
+  connections, so a race the constraint prevents was reported as a verified finding.
+- `CLEAN` was printed although transactions aborted with `SQLITE_BUSY_SNAPSHOT`.
+- A commit between `BEGIN` and the first read was counted as an abort, and the invariants of
+  that schedule were never checked.
+- Shrinking a race that uses an explicit transaction could exit 2 with "invalid transaction
+  state" instead of reporting the finding.
+- The repro written by `replay` ran steps that a guard had skipped.
+- Savepoints and `PRAGMA` inside a transaction could give a false `clean`.
+
+Results on the changed tree (same host, Python 3.14.10, SQLite 3.54.1):
+
+- `blood check` and `blood lint` → exit 0 (1 project advice, the same as before).
+- `blood test` → 82 passed, 0 failed.
+- `python3 tests/host/run_host_tests.py` → 24 unittest tests OK; verifier 26 passed, 0
+  failed, 1 skipped. With `BLOODWITNESS_RUN_SLOW=1`: 27 passed, 0 failed, 0 skipped.
+- `BLOODWITNESS_FUZZ=2400 python3 tests/host/test_differential.py` → OK: every outcome count
+  equals stock SQLite's in 2,400 random scenarios, the bundled examples, and the statement
+  forms.
+- `scripts/demo.sh` and `tests/host/probe_bsqlite_semantics.py` → exit 0.
+

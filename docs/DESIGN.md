@@ -25,6 +25,7 @@ Top-level keys:
 | `[[templates]]` | array of tables | yes | named transaction templates |
 | `[[instances]]` | array of tables | yes, exactly 2 | concrete connections |
 | `[[invariants]]` | array of tables | yes, at least 1 | checks evaluated at quiescence |
+| `[connection]` | table | no | settings of both connections: `foreign_keys` (default `false`), `on_stale_snapshot` (default `"report"`) |
 | `[limits]` | table | no | `max_schedules` (default 1000), `max_depth` (default 16) |
 
 Template table:
@@ -43,13 +44,20 @@ Step keys:
 - `id` optional str, default `"s<n>"` (0-based within template); unique within template is nice but not required.
 - `sql` required non-empty str: exactly one SQLite statement (a trailing `;` is allowed;
   an internal `;` outside string literals is rejected with a clear diagnostic).
-- `when` optional inline table `{ var = "<name>", op = "<op>", value = <i64> }`. `op` is
-  one of `eq`, `ne`, `lt`, `le`, `gt`, `ge` (default `eq` if omitted). Guard compares the
-  saved integer variable with `value`. An undefined variable makes the guard false (so
-  shrinking can never turn a guarded step into an unguarded one).
+- `params` optional list: where each `?` of the step gets its value, in order. An entry is a
+  literal int or str, `{ param = <i> }` (0-based index into the instance's `params`), or
+  `{ var = "<name>" }` (a variable saved by an earlier step of the same template). The list
+  must have exactly one entry per placeholder. Without `params`, see "Parameter binding".
 - `save` optional str: only valid on row-returning steps (`SELECT`/`WITH`/`VALUES`); saves
-  the first cell of the first row as an `i64`. Non-integer / NULL / no row is a clear
-  runtime scenario error. Variable names are per-instance.
+  the first cell of the first row, which may be an integer, text, or NULL. No row saves NULL.
+  A REAL or BLOB cell is a runtime scenario error. Variable names are per-instance.
+- `when` optional inline table `{ var = "<name>", op = "<op>", value = <int or str> }`. `op`
+  is one of `eq`, `ne`, `lt`, `le`, `gt`, `ge` (default `eq` if omitted), or `is_null` /
+  `not_null`, which take no `value`. `lt`/`le`/`gt`/`ge` need an integer `value`. As in SQL,
+  comparing a saved NULL is never true. Comparing text with an integer is a runtime scenario
+  error. An undefined variable makes the guard false (so shrinking can never turn a guarded
+  step into an unguarded one); for the same reason a step whose `params` name an unset
+  variable is skipped.
 
 Instance table:
 
@@ -61,16 +69,41 @@ params = ["alice"]   # optional, default []; values are int or str (TOML has no 
 ```
 
 Parameter binding: a step's SQL may use positional `?` placeholders (count `?` outside
-single/double-quoted SQL literals). If it has `k > 0` placeholders, bind the instance's
-first `k` params (in order). Fewer params than placeholders is a validation error. Zero
-placeholders means no binding (do not call a binding exec with unused params). `?NNN` and
-named parameters are out of scope for v0.1.
+single/double-quoted SQL literals). A step with `params` binds them as listed. A step
+without `params` and with `k > 0` placeholders binds the instance's first `k` params (in
+order); fewer params than placeholders is a validation error. Zero placeholders means no
+binding (do not call a binding exec with unused params). Numbered (`?1`) and named (`:x`,
+`@x`, `$x`) placeholders are rejected.
+
+Connection table:
+
+```toml
+[connection]
+foreign_keys = true              # default false, as in SQLite and in Python's sqlite3
+on_stale_snapshot = "report"     # "report" (default), "retry", or "fail"
+```
+
+`PRAGMA foreign_keys` is a per-connection setting, so running it in `schema` or `data` would
+affect only the setup connection. A scenario that does so without setting
+`[connection] foreign_keys` is rejected, because its foreign keys would silently not be
+enforced. The setting applies to the setup connection, both instance connections, and the
+emitted repro.
+
+`on_stale_snapshot` says what a stale-snapshot abort (`SQLITE_BUSY_SNAPSHOT`) means for the
+application:
+
+- `report`: the check passes (exit 0) with its own status, `stale_aborts`.
+- `retry`: the application rolls back and restarts the transaction, so aborts are only
+  counted. No extra schedules are needed: an aborted transaction wrote nothing, so the retry
+  is equivalent to another enumerated interleaving, the one where it starts later.
+- `fail`: if no invariant is violated, the first abort becomes the finding, with the reserved
+  invariant id `sqlite_busy_snapshot`.
 
 Invariant table:
 
 ```toml
 [[invariants]]
-id = "no_double_booking"         # unique, non-empty
+id = "no_double_booking"         # unique, non-empty, not "sqlite_busy_snapshot"
 description = "..."              # optional, default ""
 sql = "SELECT count(*) FROM ..." # single row-returning statement
 expected = 0                     # scalar form: int or str (TOML has no null literal)
@@ -104,7 +137,8 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
 
 - `create_template(s)` builds `/bw-template.db` in the ambient `Fs` (MemFs in tests, host
   Fs in the CLI). Use `Database.open_writer("/bw-template.db", "/")`, execute
-  `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then `s.schema_sql`, then
+  `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then `PRAGMA foreign_keys=ON` or
+  `OFF` from `s.connection.foreign_keys`, then `s.schema_sql`, then
   `s.data_sql` (non-empty parts). Any SQLite error becomes a `model.Error.Message` with
   the stage (`schema`, `data`) and `bsqlite.error_text`. **Checkpoint before closing**:
   `bsqlite`'s `Database.close` does not checkpoint the WAL, so committed schema/data
@@ -114,7 +148,7 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
   converted to `model.Error`.
 - `evaluate_plan(s, template, plan, run_id)` writes `template` to
   `/bw-run-<run_id>.db`, opens two writer connections on it with `busy_timeout=0` and
-  scratch `"/"`, and executes `plan` actions in order. Each action `{conn, step}` executes
+  scratch `"/"` and the scenario's `foreign_keys` setting, and executes `plan` actions in order. Each action `{conn, step}` executes
   `s.templates[instance[conn].template].steps[action.step]` with `conn`'s params and saved
   variables. It must close both connections on every path and never leak a live bsqlite
   `Database` (linear values must be consumed).
@@ -125,13 +159,23 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
     through `query`); it never marks a read snapshot. Everything else is non-row-returning.
     `INSERT ... RETURNING` is executed with `exec` (no capture); use `save` only on
     row-returning steps.
+  - Two kinds of step are a fatal `model.Error` that says how to rewrite them, because
+    bsqlite 0.0.19 locks or takes snapshots differently from SQLite there and the result
+    could be a false clean: `SAVEPOINT`, `RELEASE`, and `ROLLBACK TO` anywhere, and `PRAGMA`
+    inside an explicit transaction.
   - transaction state is tracked per connection (also use `Database.is_in_transaction`
     where helpful): explicit transaction opened by `BEGIN`/`BEGIN DEFERRED/IMMEDIATE/EXCLUSIVE`;
-    `has_read` set when a row-returning step succeeds inside an explicit transaction;
+    `has_read` set when a row-returning step with a `FROM` succeeds inside an explicit
+    transaction (a query that reads no table takes no snapshot);
     `has_write` set when a non-row-returning non-transaction-control step succeeds inside
     an explicit transaction; `writer_conn` is the connection that successfully ran
     `BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE` or a write inside an explicit transaction and has
     not yet committed/rolled back.
+  - **Snapshot timing.** SQLite does nothing at `BEGIN`/`BEGIN DEFERRED`; the first statement
+    that reads or writes the database takes the snapshot. bsqlite 0.0.19 takes it at `BEGIN`,
+    which would report aborts that SQLite does not have and leave those schedules unchecked.
+    The engine therefore holds a deferred `BEGIN` back (`pending_begin`) and runs it right
+    before that connection's next statement, except a query without `FROM`.
   - `.Busy` from bsqlite is classified explicitly:
     - if another connection currently holds `writer_conn` (static interleaving attempts a
       blocked step while the other writer is still open): return `EvalOutcome.LockWait`
@@ -149,7 +193,7 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
     `.Corrupt`, `.Mismatch`, `.IntegerOverflow`, `.ResourceLimit`, etc.) is a fatal
     `model.Error` diagnostic naming the instance, step id and `bsqlite.error_text`; never
     silently skip unsupported SQL. (`.NotFound` has no application meaning here; fatal.)
-  - guard false: do not run SQL; append TraceEvent status `"skipped"`; continue.
+  - guard false, or a param names an unset variable: do not run SQL; append TraceEvent status `"skipped"`; continue.
   - on success: append TraceEvent status `"ok"` and a short value summary
     (`"0"` for a saved scalar, `"rows=N"` for an unsaved query, `"changes=N"` for DML,
     `"ok"` for transaction control). Update saved vars / flags.
@@ -197,6 +241,8 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
    `bounded = true`. `schedules_explored` counts every evaluated candidate (including
    lock-wait/stale/failed candidates); `schedules_total = C(total, n0)`; `max_schedules`
    is the cap used; `depth` total actions.
+   `completed_schedules` counts `Completed` candidates, the only ones whose invariants are
+   evaluated.
    For each candidate: build an action plan interleaving the per-connection steps in that
    order, call `engine.evaluate_plan` with a new run_id. Count `lock_waits`,
    `stale_snapshots`, `tx_failures`. If `Completed` with violations non-empty (and no
@@ -204,16 +250,27 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
    as the shrink seed.
 5. **Shrink** (only if a failing plan exists): greedily remove actions. For i from 0 while
    i < plan.len(): candidate = plan without index i; replay on fresh run_id; accept iff
-   outcome is `Completed` with a violation whose id equals the first violation id of the
-   current best (also require same first violated id, not merely any violation). Count
-   each replay in `shrink_replays`; do not count the initial exploration. On accept,
-   replace best; restart scan from 0 (or continue carefully) until one full pass removes
-   nothing. The engine's open-transaction guard prevents shrinking away COMMIT. Guard
+   - the outcome is `Completed` and its first violation id equals the first violation id of
+     the current best (not merely any violation), and
+   - the candidate passes the serial oracle: both instances still have steps, and those steps
+     hold every invariant alone and in both serial orders. Without this rule a race can
+     shrink to half a transaction that is wrong with no concurrency at all.
+
+   Removing a step can leave SQL that does not run, such as `COMMIT` without its `BEGIN`. An
+   error during a shrink replay rejects the candidate; it does not fail the check. Count each
+   candidate in `shrink_replays`; do not count its serial-oracle runs or the initial
+   exploration. On accept, replace best and restart the scan from 0 until one full pass
+   removes nothing. The engine's open-transaction guard prevents shrinking away COMMIT. Guard
    undefined=fail prevents shrinking away reads that only feed skips. Store
    `initial_actions = total`, `final_actions = best.len()`, trace/violations from the
    final best replay, `invariant_id` = first violation id, description from that
    invariant, and `replay_token = repro.replay_token(best)`. A finding is left as
    `.None` if no failing candidate.
+
+   With `on_stale_snapshot = "fail"` and no failing schedule, the first `StaleSnapshot` plan,
+   cut after the aborting action, is the shrink seed instead. A candidate is accepted iff the
+   same step of the same connection still aborts as its last action. The finding has one
+   violation: id `sqlite_busy_snapshot`, got `SQLITE_BUSY_SNAPSHOT`, expected `ok`.
 6. Timing: measure wall ns around serial oracle + exploration + shrink using
    `std.perf.now_ns()` (or `std.sys.Clock.now()`; use whatever compiles in native tests
    with only Fs? `std.perf.now_ns` works — verify). `elapsed_ns` in report.
@@ -238,14 +295,17 @@ stay in memory and only scenario input/output use host Fs! (Important for CLI.)
   - shebang `#!/usr/bin/env python3`, docstring noting generated by bloodwitness, scenario
     name, and that it uses only the standard library and stock `sqlite3`.
   - Embed schema and data scripts, the concrete executed actions (conn index, SQL string
-    with `?` placeholders, bound params list) derived from `s` and `plan`, and invariants.
-    Only actions in `plan` are emitted (they are the shrunk, executed steps). Bind params
-    using the same rule as engine (count `?`; take instance params prefix).
+    with `?` placeholders, params list) derived from `s` and `plan`, and invariants. The CLI
+    passes only actions that ran: skipped steps, and anything after an abort, are left out.
+    Params come from `engine.step_bindings`. A param bound to a saved variable is emitted as
+    `{"saved": "<name>"}`, and `SAVES` maps the action that reads it to that name, so the
+    script uses the value stock SQLite returned and not the one bsqlite returned.
   - Create a temporary directory (tempfile.TemporaryDirectory) and DB file; one setup
     connection with `isolation_level=None`: `PRAGMA journal_mode=WAL`, `executescript`
     schema then data if non-empty; close. Open two stock connections with
     `sqlite3.connect(path, isolation_level=None, timeout=0.0)`, and
-    `PRAGMA busy_timeout=0`; execute actions in order (`conn.execute(sql, params)`; fetch
+    `PRAGMA busy_timeout=0`, and set `PRAGMA foreign_keys` on every connection from the
+    scenario; execute actions in order (`conn.execute(sql, params)`; fetch
     rows when `cursor.description is not None` to consume SELECTs). Execute every action
     in the plan (guards were resolved during exploration; shrunk plan contains only
     executed actions; skipped actions were removed).
@@ -257,6 +317,11 @@ stay in memory and only scenario input/output use host Fs! (Important for CLI.)
     expected=<...>` (single line, keep details simple). If any invariant fails, print all
     failed-marker lines and `sys.exit(1)`. If none fail, print
     `BLOODWITNESS_REPRO: no violation scenario=<name> sqlite=<version>` and exit 0.
+  - For a stale-snapshot finding (`expected_ids` contains `sqlite_busy_snapshot`),
+    `STALE_ABORT_AT` is the index of the last action. If exactly that action fails with
+    extended code 517, print the marker line with id `sqlite_busy_snapshot`,
+    `got=SQLITE_BUSY_SNAPSHOT expected=ok`, and exit 1. Python before 3.11 does not expose the
+    code, so there the script accepts the message `database is locked`.
   - If `expected_ids` is non-empty, the Python script still checks all invariants, but
     the stock verifier requires one of the expected ids to appear violated. (Marker format
     must let the verifier check both marker and id.)
@@ -292,7 +357,8 @@ integer. Unknown flags/commands/missing args → stderr diagnostic + exit 2.
 
 Exit codes:
 - `0`: clean (no finding in explored bounded schedules), regardless of bounded flag (text
-  and JSON clearly say BOUNDED when cap hit).
+  and JSON clearly say BOUNDED when cap hit). Also `stale_aborts`: no invariant violation,
+  but SQLite aborted transactions in some schedules.
 - `1`: verified finding (check) or reproduced token (replay), only after stock verification.
 - `2`: usage error, scenario/parse/IO/runtime/unsupported SQL error, serial-oracle
   scenario/invariant bug, or a candidate that did not reproduce on stock SQLite
@@ -312,7 +378,10 @@ Exit codes:
    `"unverified"`, do NOT write/overwrite the final repro path with a false repro, print
    a clear divergence message (and JSON), exit 2. (The probe file may remain under
    `.blood/` for debugging.)
-5. If no finding: status `"bounded_clean"` if `report.bounded` else `"clean"`; exit 0.
+5. If no finding: status `"stale_aborts"` if `stale_snapshots > 0` and the policy is not
+   `retry`, else `"bounded_clean"` if `report.bounded`, else `"clean"`; exit 0. The
+   `stale_aborts` text report says how many schedules aborted, how to fix it, and how to set
+   the policy; it says BOUNDED when the cap was hit, and JSON has `exploration.bounded`.
 6. `--json`: stdout must be a single valid JSON object and nothing else (diagnostics on
    stderr only). Without `--json`: readable report on stdout; usage/errors on stderr.
 
@@ -327,6 +396,8 @@ Exit codes:
    (default `repro.py`), print replay report, exit 1; if unverified: exit 2. JSON includes
    token, plan, output, stock fields, reproduced true/false.
    `replay` exit 1 when reproduced mirrors `check` and `repro.py` (nonzero when bug present).
+   With `on_stale_snapshot = "fail"`, a plan that ends in a stale-snapshot abort counts as
+   reproduced, with the `sqlite_busy_snapshot` violation. Under the other policies it does not.
 3. Replay should not rerun serial oracle/explorer/shrink; exact plan only.
 
 `check` text report should include: tool/version/engine line, scenario name/description,
@@ -338,9 +409,10 @@ numbered steps (instance name, step id, SQL, value), stock verification + SQLite
 repro path, replay token + exact replay command; clear clean/bounded/serial/unverified
 messages. JSON schema fields (at minimum):
 `tool`, `version`, `scenario` {name,path,description}, `status`, `model` {engine, journal_mode:"wal",
-instances:2, busy_timeout_ms:0, lock_wait_policy:"folded_to_post_commit_order"},
+instances:2, busy_timeout_ms:0, foreign_keys, lock_wait_policy:"folded_to_post_commit_order",
+on_stale_snapshot},
 `exploration` {schedules_explored, schedules_total, max_schedules, depth, max_depth, bounded,
-lock_waits, stale_snapshots, tx_failures, failing_schedules, single_instance_tested,
+completed_schedules, lock_waits, stale_snapshots, tx_failures, failing_schedules, single_instance_tested,
 serial_orders_tested, serial_failures:[{order, violations:[{id,got,expected}]}]},
 `finding` (object or null) with invariant_id, description, actions, minimal_schedule
 [{conn, instance, step, step_id, sql, status, value}], violations [{id,description,got,expected}],
@@ -348,7 +420,7 @@ shrink {initial_actions, final_actions, replays}, `repro` {path, stock_verified,
 stock_sqlite_version, marker} or null, `replay_token` (string or null), `timing`
 {elapsed_ms, schedules_per_sec}. Only `status == "finding"` (stock-verified) may populate
 `finding`, `repro`, or `replay_token`; for `status == "unverified"` all three are `null`
-(and for `clean`/`bounded_clean`/`serial_bug` as well), so no JSON consumer can mistake a
+(and for `clean`/`bounded_clean`/`stale_aborts`/`serial_bug` as well), so no JSON consumer can mistake a
 rejected candidate for a reported finding. Text mode may still show the rejected
 candidate under an explicit `CANDIDATE VIOLATION (UNVERIFIED - not reported as a finding)`
 heading. For error output under `--json`:
@@ -404,12 +476,6 @@ Tests live in sibling `*_tests.blood` files, namespace matching, and use `provid
 std.sys.MemFs }` where DB/Fs is needed. Run `blood check` and `blood test <file>` on owned
 targets; full integration is done by the orchestrator.
 
-Blood environment for every agent:
-
-```sh
-export HOME=/tmp/opencode/blood-spike/home
-export PATH=/tmp/opencode/blood-spike/home/.blood/bin:$PATH
-```
-
-Never modify anything outside the assigned worktree (except /tmp/opencode/sqlwitness-dev
-scratch). Use `git add` + `git commit` in the worktree with a clear message.
+Install the pinned toolchain as described in `README.md` and put `$HOME/.blood/bin` on `PATH`.
+Never modify anything outside the assigned worktree. Use `git add` + `git commit` in the
+worktree with a clear message.

@@ -76,9 +76,12 @@ max_depth = 16
 ```
 
 - Exactly **2** `[[instances]]`; at least 1 invariant; `version = 1`; unknown keys rejected.
-- Each step is one SQLite statement (trailing `;` allowed). `save` is valid only on `SELECT`/`WITH`/`VALUES` steps and saves the first cell of the first row as an integer; non-integer/NULL/no-row is a runtime scenario error.
-- `when` is an integer guard: `op` in `eq`, `ne`, `lt`, `le`, `gt`, `ge` (default `eq`); an undefined variable makes it false. Variables are per-instance.
-- Params: positional `?` only; a step with `k` placeholders binds the instance's first `k` params (int/str; TOML has no null literal).
+- Each step is one SQLite statement (trailing `;` allowed). `save` is valid only on `SELECT`/`WITH`/`VALUES` steps and saves the first cell of the first row: integer, text, or NULL (no row is NULL).
+- `when` guards a step: `op` in `eq`, `ne`, `lt`, `le`, `gt`, `ge` (default `eq`, `value` int or str) or `is_null`, `not_null` (no `value`). An undefined variable makes it false. Variables are per-instance.
+- No `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` steps and no `PRAGMA` inside a transaction (both are errors). Leave out nested `SAVEPOINT`/`RELEASE` pairs; write an outermost pair as `BEGIN`/`COMMIT`.
+- Placeholders: positional `?` only. A step's `params` list says where each one comes from: a literal, `{ param = 0 }` (instance param by index), or `{ var = "balance" }` (saved earlier). Without the list, a step binds the instance's first `k` params.
+- **Copy what the app does.** If the app reads a value, changes it in code, and writes it back, bind the saved value: `{ sql = "UPDATE a SET bal = ? + ? WHERE id = 1", params = [{ var = "bal" }, { param = 0 }] }`. Writing `bal = bal + ?` instead hides the lost update.
+- `[connection]`: set `foreign_keys = true` if the app enables them. `on_stale_snapshot` is `"report"` (default), `"retry"` (only if the app restarts the whole transaction on "database is locked"), or `"fail"`.
 - Invariants: `sql` is a single `SELECT`/`WITH`/`VALUES` query; scalar `expected` (int/str, compares first cell of first row) or `kind = "empty"` (no rows allowed). All invariants are evaluated at quiescence after both connections are out of transactions.
 - `[limits]`: `max_schedules` default 1000, `max_depth` default 16 (total steps across both instances ≤ `max_depth`).
 - Full rules and validation messages: `docs/DESIGN.md` §1.
@@ -90,6 +93,7 @@ max_depth = 16
 | `finding` | 1 | Shrunk schedule violates an invariant and `repro.py` failed on stock SQLite (marker `BLOODWITNESS_REPRO: invariant <id> violated`, exit 1). | Read the minimal schedule and violated values; run `python3 repro.py`; fix the transaction (e.g. `BEGIN IMMEDIATE`, single-statement update, constraint, guard) and re-check. |
 | `clean` | 0 | No invariant violation in the interleavings explored within this 2-instance model. | Not a proof of correctness; add invariants/scenarios for more coverage. |
 | `bounded_clean` (report says **BOUNDED**) | 0 | Hit `max_schedules`; only N of M interleavings were explored. | Not a proof. Raise `--max-schedules N` (cap 100000) or simplify the scenario. |
+| `stale_aborts` | 0 | No invariant violation, but in some schedules SQLite aborted a transaction with `SQLITE_BUSY_SNAPSHOT` ("database is locked"): it read, another connection committed, then it wrote. | Tell the user; this is not clean. Use `BEGIN IMMEDIATE`, or retry the whole transaction and set `on_stale_snapshot = "retry"`. |
 | `serial_bug` | 2 | An instance alone or a serial order already fails/violates the invariant. | Fix the scenario invariant/data/template; this is a scenario/data bug, not a concurrency finding. |
 | `unverified` | 2 | Candidate failed in bsqlite but did not reproduce on stock Python `sqlite3` (or Python is missing). | No finding is reported and `repro.py` is not written. Check `--python`/stock SQLite error output and bsqlite notes. |
 | `not_reproduced` (replay) | 2 | The token no longer violates an invariant against this scenario. | Re-run `check`; scenario or SQL changed. |
@@ -101,8 +105,8 @@ JSON output has `tool`, `version`, `scenario`, `status`, `model`, `exploration`,
 
 - **Only trust stock-verified findings.** Report a finding only when the emitted script exits 1 on stock `sqlite3` with the expected invariant marker; never report a bsqlite-only result.
 - **Say "bounded schedule exploration (N of M interleavings, depth d)"** and "reproduces on stock SQLite 3.x". Never claim proof, exhaustive correctness, SQLite fidelity, or Jepsen-style results.
-- **Model scope:** single process, WAL, exactly 2 connections, statement-level interleavings, `busy_timeout=0` in the emitted repro. Lock-acquisition `.Busy` (contended `BEGIN IMMEDIATE`, autocommit write) is folded into post-commit ordering — it models busy-wait/retry, while a bare zero-timeout app would get an error. Stale-snapshot `.Busy` after a read is terminal and **not** reported as a finding.
-- **bsqlite SQL subset applies:** no `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `GLOB`/`REGEXP`/`MATCH`, custom collations, most virtual tables (some FTS5/`json_each`/`json_tree` only), UTF-16, evaluating `VIRTUAL` columns; writes refuse expression indexes, non-FTS5 virtual tables, auto-vacuum. See `docs/BSQLITE-NOTES.md`.
+- **Model scope:** single process, WAL, exactly 2 connections, statement-level interleavings, `busy_timeout=0` in the emitted repro. Lock-acquisition `.Busy` (contended `BEGIN IMMEDIATE`, autocommit write) is folded into post-commit ordering — it models busy-wait/retry, while a bare zero-timeout app would get an error. A stale-snapshot abort is reported as `stale_aborts`, or as the finding `sqlite_busy_snapshot` with `on_stale_snapshot = "fail"`.
+- **bsqlite SQL subset applies:** no `DEFAULT (expression)` (use a constant default), expression indexes, upsert inside triggers, `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `GLOB`/`REGEXP`/`MATCH`, custom collations, `WITH` before `INSERT`/`UPDATE`/`DELETE`, `json_each`/`json_tree`, most virtual tables, UTF-16, evaluating `VIRTUAL` columns; writes refuse expression indexes, non-FTS5 virtual tables, auto-vacuum. See `docs/BSQLITE-NOTES.md`.
 - **Shrinking is greedy/local** and tied to the first violated invariant; all failed invariants are still checked by `repro.py`. It only removes actions.
 - **No network, crypto, TLS, or FFI.** Stock verification runs local Python only and needs Python 3 installed. Pre-alpha toolchain (Blood 0.0.19 pinned); platform floors apply (macOS 15+ arm64, Linux x86-64-v3, Linux arm64 where available).
 

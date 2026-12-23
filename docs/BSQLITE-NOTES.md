@@ -4,11 +4,10 @@ Evidence for the README, examples, and verification report. Everything under
 **Verified** was measured on this machine with:
 
 - Blood `0.0.19` (`#5e13f0cd`), locked `bsqlite` package
-  (`blake3:4f8d49e1...`, loaded from `.blood/pkgs/4f8d49e1.../`, not the
-  working-tree docs clone `/tmp/opencode/blood`, which is at `988de6d` and
-  differs in several features; see caveat at the end).
-- Scratch probe: `/tmp/opencode/sqlwitness-dev/probe-scratch/` (`src/probe.blood`,
-  `probe-output.txt`, `probe-output-release.txt`), using `provide { std.sys.MemFs,
+  (`blake3:4f8d49e1...`, loaded from `.blood/pkgs/4f8d49e1.../`). Upstream's
+  current source (`988de6d` when this was written) differs in several features; see
+  caveat at the end.
+- A scratch probe program (not in this repository) using `provide { std.sys.MemFs,
   Clock.Fixed }`. Outputs below are verbatim excerpts.
 - Stock SQLite probe: `tests/host/probe_bsqlite_semantics.py` (Python 3.14.10,
   `sqlite3` 3.54.1), exit 0, all 36 checks matched.
@@ -65,7 +64,7 @@ Accepted through `query`/`query_params`/`exec`/`exec_params` as noted:
 | `INSERT ... SELECT`, `INSERT ... DEFAULT VALUES` | accepted |
 | `UPDATE ... SET x = (SELECT ...)` correlated scalar subquery | accepted |
 | `INSERT/UPDATE/DELETE ... RETURNING` via `exec` and `exec_params` | accepted; `exec` returns `changes=1, rows=1` |
-| `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` | accepted |
+| `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` | accepted by bsqlite, but rejected in scenarios (§13) |
 | `PRAGMA ...` via `exec` (e.g. `PRAGMA table_info(t)`, `wal_checkpoint(TRUNCATE)`) | accepted; result rows discarded (`rows=0`) |
 | `glob()` scalar **function** | accepted (`SELECT glob('1*', ...)`) |
 
@@ -74,22 +73,23 @@ Rejected / limited (exact bsqlite error names and `error_text`):
 | SQL feature | Error |
 |---|---|
 | `WITH RECURSIVE` | `Unsupported` — `unsupported SQLite feature` |
+| `WITH ... INSERT`/`UPDATE`/`DELETE` | `Sql` — `SQL syntax error at byte N` |
 | `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN` | `Unsupported` — `unsupported SQLite feature` |
 | `GLOB`, `REGEXP`, `MATCH` **operators** | `Unsupported` — `unsupported SQLite feature` |
 | `UPDATE a SET ... FROM b WHERE ...` | `NotFound` — `not found` (odd class; use a correlated `SET (SELECT ...)` or separate steps) |
 | `PRAGMA ...` via `Database.query`/`query_params` (`journal_mode`, `table_info`, `foreign_keys`, `wal_autocheckpoint`) | `Sql` — `SQL syntax error at byte 0` on the locked v0.0.19 package |
 
-Note: the locked package's `README.md` differs from `/tmp/opencode/blood`'s current
+Note: the locked package's `README.md` differs from upstream's current
 README; the latter documents query-PRAGMA support added after the locked
 snapshot. Do not promise `PRAGMA` step queries or unseen features in v0.1 docs.
 
 ## 3. Binding, arity, and errors
 
-From `probe-output.txt`:
+From the probe output:
 
 - Exact positional `?`: `OK`. `?1` numbering and reuse `?1, ?1`: `OK`.
   Named `:a, :b` with positional params: **accepted** in the locked package
-  (still out of scope for the scenario format).
+  (the scenario format rejects both numbered and named placeholders).
 - Fewer params, extra params, or **any param with zero placeholders**:
   `Usage` — `usage error` (`exec_params` and `query_params` both exact-arity).
 - Multi-statement SQL in `exec_params`: `Usage` (single statement only).
@@ -222,10 +222,11 @@ WAL fk_pragma_not_persisted :: fresh_writer_after_template_pragma_on orphan_inse
 
 `PRAGMA foreign_keys=ON` in `schema` runs only on the template-creation
 connection; new evaluation connections default OFF, as does stock Python
-(`PRAGMA foreign_keys` -> 0). If a scenario relies on FK enforcement, authors
-must put `PRAGMA foreign_keys=ON` inside each template's steps (or the engine
-must apply it per connection); otherwise FK violations will not be detected.
-The same applies to other connection-local PRAGMAs.
+(`PRAGMA foreign_keys` -> 0). Scenarios therefore set `[connection] foreign_keys`,
+which the engine and the emitted repro apply to every connection, and a
+`PRAGMA foreign_keys` in `schema` or `data` without that setting is rejected
+(DESIGN §1). Other connection-local PRAGMAs in `schema` still have no effect on the
+instance connections.
 
 ## 6. Stock SQLite probe (honest contrast)
 
@@ -315,9 +316,9 @@ Things to narrow / state explicitly:
 - **Folded lock-waits:** say lock-wait candidates are folded to post-commit
   order, assuming the app waits/retries; a bare `busy_timeout=0` app would
   instead see `database is locked` (stock code 5). State this in Limitations.
-- **Stale snapshots are not findings:** they are counted separately and match
-  stock 517; only `Completed` schedules with invariant violations become
-  candidates, and only stock-verified ones are reported.
+- **Stale snapshots are reported apart from invariant violations:** they match stock
+  517 and get the status `stale_aborts`, or a stock-verified finding if the scenario
+  sets `on_stale_snapshot = "fail"`.
 - **One `.Busy`, no 517 code:** classification is heuristic (tx/read/write
   tracking); mention error taxonomy limits. bsqlite's `Constraint` message is
   generic (`constraint failed`); subkind is available separately.
@@ -327,7 +328,7 @@ Things to narrow / state explicitly:
 - **Internal template copy requires checkpoint:** user-invisible if engine
   adds it, but note in verification/engine docs; do not cite the old
   `4.94 ms/round` figure.
-- **Locked bsqlite vs docs clone:** `/tmp/opencode/blood` is at `988de6d`
+- **Locked bsqlite vs upstream:** upstream was at `988de6d`
   (newer) while `package.lock` pins bsqlite `4f8d49e1...` (753-line
   `database.blood`, no query-PRAGMA or listed later features). Tailor README
   limitations to the locked package; if upgrading later re-run these probes.
@@ -335,8 +336,8 @@ Things to narrow / state explicitly:
   `2026-12-15 16:00:00` for `CURRENT_TIMESTAMP`; stock SQLite uses live time.
   If scenarios use date/time defaults, stock repro output can differ in that
   column (not tested for finding equivalence).
-- **FK pragma:** connection-local; include `PRAGMA foreign_keys=ON` as a step
-  if FK enforcement is needed. Stock Python default is also 0.
+- **FK pragma:** connection-local; use `[connection] foreign_keys = true` if the app
+  enforces foreign keys. Stock Python default is also 0.
 
 ## 10. Assumptions and not verified
 
@@ -353,3 +354,73 @@ Things to narrow / state explicitly:
   process startup cost was not measured.
 - `last_constraint_kind()` was verified as a read after each catch by the
   probe; whether it resets as documented in every case was not re-audited.
+
+## 11. Schemas of real applications (2026-12-23)
+
+Schema and migration files were taken from the default branches of these projects on
+2026-12-23. The migrations were applied with stock SQLite, and the resulting tables,
+indexes, triggers, and views were loaded as one scenario `schema`. "Constant defaults"
+means computed defaults such as `DEFAULT (strftime('%s','now'))` were replaced by a
+constant.
+
+| Project | Objects loaded as is | With constant defaults | What fails |
+|---|---|---|---|
+| Vaultwarden | 32 of 32 | 32 of 32 | |
+| Headscale | 15 of 15 | 15 of 15 | |
+| Karakeep | 133 of 137 | 133 of 137 | one table with no comma between two `FOREIGN KEY` clauses, which SQLite tolerates, and its three indexes |
+| Atuin (four databases) | 31 of 36 | 32 of 36 | an expression index; the AI session `messages` table and its two indexes; one computed default |
+| Codex (seven databases) | 85 of 91 | 85 of 91 | upserts inside three triggers; three expression indexes |
+| opencode (two small databases) | 6 of 6 | 6 of 6 | |
+| Total | 302 of 317 | 303 of 317 | |
+
+This covers loading a schema, not running the applications' transactions. opencode's
+main migrations are not included: 35 statements failed on stock SQLite in the test
+harness, so there was no reference to compare with. The failures are errors that name the
+statement, so none of them can produce a wrong result. A scenario needs only the tables
+its transactions touch, so an object that does not load can usually be left out or
+rewritten:
+
+- `DEFAULT (expression)`: use a constant default, or insert the value explicitly.
+- Expression index: leave it out, unless it is `UNIQUE` and the race depends on it.
+- Upsert inside a trigger: `INSERT OR IGNORE` the initial row, then `UPDATE` it. (`INSERT
+  ... SELECT ... WHERE NOT EXISTS` inside a trigger is not supported either.)
+
+Upstream has since added `DEFAULT (expression)`, but 0.0.19 is the latest release.
+
+## 12. Snapshot timing of `BEGIN DEFERRED` (differs from SQLite)
+
+SQLite does nothing at `BEGIN DEFERRED`: the first statement that uses the database takes
+the read snapshot. bsqlite 0.0.19 takes it at `BEGIN`. When the other connection commits
+between the `BEGIN` and the first read, SQLite sees the new data and can write, while
+bsqlite sees the old data and its write fails with `.Busy`. Without a workaround,
+bloodwitness would count aborts that SQLite does not have, and would never check the
+invariants of those schedules.
+
+The engine holds the `BEGIN` back until the connection's next statement that uses the
+database (DESIGN §2). A query without `FROM`, such as `SELECT datetime('now')`, does not
+count, as in SQLite.
+
+`tests/host/test_differential.py` checks this and the other outcome classes: it runs every
+interleaving of the examples and of random scenarios on stock SQLite as well and compares
+the counts. On 2026-12-23, 2,400 random scenarios gave no difference with SQLite 3.54.1.
+
+## 13. Other differences found by the differential tests
+
+A sweep of statement forms against SQLite 3.54.1 (2026-12-23) found these. The forms that
+match are in `test_statement_forms_match_stock_sqlite`.
+
+| Statement | Difference | bloodwitness |
+|---|---|---|
+| `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | the snapshot is taken too early, and a write inside a savepoint does not notice a stale snapshot | rejected with the rewrite |
+| `PRAGMA` inside a transaction | some take a read snapshot in SQLite and some do not | rejected; run it before `BEGIN` |
+| `WITH ... INSERT`/`UPDATE`/`DELETE` | syntax error in bsqlite | error |
+| `json_each`, `json_tree` | unsupported in every form tried; `json_extract` works | error |
+| `EXPLAIN`, `ANALYZE` | unsupported | error |
+| `DELETE FROM t` without `WHERE` when `t` is already empty | takes no write lock, so a stale-snapshot abort is missed | **not detected** |
+| `DROP TABLE IF EXISTS` on a missing table | bsqlite takes a write lock, SQLite does not: extra lock waits | not detected |
+| query whose `FROM` names no table, such as `SELECT * FROM (SELECT 1)` | counted as a read, so an abort can be reported that SQLite does not have | not detected; rejected by stock verification under `fail` |
+| `PRAGMA wal_checkpoint` as a step | different outcome counts while the other connection is active | not detected |
+
+Leaving out a nested `SAVEPOINT`/`RELEASE` pair is safe: on stock SQLite, all 2,772
+interleavings of three nested scenarios had the same outcome with and without the pair, and
+an outermost pair behaved exactly like `BEGIN`/`COMMIT`.
