@@ -8,9 +8,7 @@
 
 ## 90-second demo
 
-The transcript below is the expected output from the v0.1 contract in [docs/DESIGN.md](docs/DESIGN.md). The contract-level facts (6 of 6 interleavings, depth 4, token `bw1:4:0.0,1.0,0.1,1.1`, 4 shrink replays, 70 interleavings, 68 folded lock-waits, 2 completed, clean) are fixed by the scenarios; exact wording, spacing, timing, and the stock SQLite patch version come from the built binary and must be replaced with real output where marked.
-
-<!-- ORCHESTRATOR: VERIFY/REPLACE the entire demo transcript below with measured output from the integrated release binary. Every console block is expected-from-contract text, not captured output. Keep the covered commands, exit codes, and contract numbers. -->
+The transcript below was captured from the release binary on the build host (Linux x86_64, Python 3.14.10 with stock SQLite 3.54.1). Timings vary between runs; the [measured numbers](#measured-numbers) table reports medians over three runs.
 
 **1. Build**
 
@@ -21,11 +19,7 @@ $ ./bloodwitness --version
 bloodwitness 0.1.0
 ```
 
-<!-- ORCHESTRATOR: verify `--version` output format. -->
-
 **2. Check the buggy scenario.** Two autocommit bookers each check availability and insert; 2 steps per instance, 4 actions total, `C(4,2) = 6` interleavings.
-
-<!-- ORCHESTRATOR: VERIFY/REPLACE this report with the actual `bloodwitness check examples/booking.toml` text output; keep invariant no_double_booking, 6 of 6, depth 4, serial oracle 2/2 + 2/2, 0 folded lock-waits, shrink 4 replays -> 4 actions, stock verification, repro path, token bw1:4:0.0,1.0,0.1,1.1. Replace `<elapsed-ms>` and `<schedules-per-sec>` with the measured timing from this run. -->
 
 ```console
 $ ./bloodwitness check examples/booking.toml
@@ -59,13 +53,11 @@ repro: repro.py
 replay token: bw1:4:0.0,1.0,0.1,1.1
 replay command: bloodwitness replay examples/booking.toml bw1:4:0.0,1.0,0.1,1.1
 run repro: python3 repro.py
-timing: <elapsed-ms> ms, <schedules-per-sec> schedules/sec
+timing: 3.841 ms, 1562 schedules/sec
 result: FINDING - verified on stock SQLite; repro written to repro.py (exit 1)
 $ echo $?
 1
 ```
-
-<!-- ORCHESTRATOR: replace 3.54.1 / sqlite=3.54.1 in the report, repro output, and replay output with the measured stock SQLite version. -->
 
 The serial-oracle line means both single-instance runs (2/2) and both serial orders (2/2) pass with 0 failures; the 6 explored interleavings contain 4 failing schedules; the shrinker tries 4 removals and keeps all 4 actions. Only after `repro.py` exits 1 on stock Python `sqlite3` is the finding reported.
 
@@ -80,8 +72,6 @@ $ echo $?
 
 **4. Check the fixed scenario.** The same check-and-insert is wrapped in `BEGIN IMMEDIATE ... COMMIT`; the second writer's lock acquisition is folded into the post-commit order, where it reads `existing = 1` and skips its insert.
 
-<!-- ORCHESTRATOR: VERIFY/REPLACE this report with the actual `bloodwitness check examples/booking_fixed.toml` output; keep 70 interleavings, 68 lock-waits folded, 2 completed, clean, exit 0. Replace `<elapsed-ms>` and `<schedules-per-sec>` with measured timing. -->
-
 ```console
 $ ./bloodwitness check examples/booking_fixed.toml
 bloodwitness 0.1.0 | engine: bsqlite two-connection statement-level explorer
@@ -95,7 +85,7 @@ coverage: COMPLETE within this two-instance model - all 70 interleavings evaluat
 activity: lock-waits folded=68, stale snapshots=0, tx failures=0, failing schedules=0
 shrink: not run (no failing schedule)
 stock verification: not run (no candidate finding)
-timing: <elapsed-ms> ms, <schedules-per-sec> schedules/sec
+timing: 7.209 ms, 9709 schedules/sec
 result: CLEAN - no invariant violation in all 70 interleavings (complete within this model) (exit 0)
 $ echo $?
 0
@@ -105,16 +95,12 @@ Of the 70 explored candidates, 68 are folded lock-waits and the remaining **2 co
 
 **5. Machine-readable output.** `--json` prints exactly one JSON object on stdout (the check still exits 1 on a finding; use `set -o pipefail` in CI when piping).
 
-<!-- ORCHESTRATOR: VERIFY/REPLACE the filter command/output with the actual JSON fields. -->
-
 ```console
 $ ./bloodwitness check examples/booking.toml --json | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["status"], d["exploration"]["schedules_explored"], d["finding"]["invariant_id"], d["replay_token"])'
 finding 6 no_double_booking bw1:4:0.0,1.0,0.1,1.1
 ```
 
 **6. Replay the token.** `replay` reruns the exact plan, stock-verifies it, rewrites `repro.py`, and exits 1 only if the violation reproduces on stock SQLite.
-
-<!-- ORCHESTRATOR: VERIFY/REPLACE this replay report with actual output. -->
 
 ```console
 $ ./bloodwitness replay examples/booking.toml bw1:4:0.0,1.0,0.1,1.1
@@ -140,9 +126,7 @@ $ echo $?
 1
 ```
 
-**7. Start from a captured trace.** `init` turns a simple text or JSON trace into a parseable scenario skeleton with `-- TODO` schema/data placeholders and one placeholder invariant to replace. With two labels carrying identical ordered SQL, the two labels are merged into one template `tx` used by instances `T1` and `T2`; `init` writes nothing to stdout when `-o` is given (stdout otherwise).
-
-<!-- ORCHESTRATOR: VERIFY/REPLACE init behavior description (merge rule, generated comments, placeholder invariant) and stdout against actual output after integration. scripts/fixtures/trace.txt and trace.json are sample traces. -->
+**7. Start from a captured trace.** `init` turns a simple text or JSON trace into a parseable scenario skeleton with `-- TODO` schema/data placeholders and one placeholder invariant to replace. With two labels carrying identical ordered SQL, the two labels are merged into one template `tx` used by instances `T1` and `T2`; `init` writes nothing to stdout when `-o` is given (stdout otherwise). `scripts/fixtures/trace.txt` and `scripts/fixtures/trace.json` are sample traces.
 
 ```console
 $ cat trace.txt
@@ -157,6 +141,13 @@ T2: COMMIT
 $ ./bloodwitness init trace.txt -o scenario.toml
 $ echo $?
 0
+$ grep -E '^(name = "trace"|\[\[templates\]\]|\[\[instances\]\]|\[\[invariants\]\]|id = "placeholder")' scenario.toml
+name = "trace"
+[[templates]]
+[[instances]]
+[[instances]]
+[[invariants]]
+id = "placeholder"
 ```
 
 ## Build and install
@@ -309,8 +300,6 @@ kind = "empty"   # violation when the query returns rows
 | `examples/job_queue_fixed.toml` | Same claim wrapped in `BEGIN IMMEDIATE ... COMMIT` (5 steps per instance, depth 10) | Clean; 252 interleavings explored, 250 lock-waits folded, 2 completed |
 | `examples/stale_snapshot.toml` | Explicit `DEFERRED` transactions read and then write; the stale writer gets a stale-snapshot abort instead of corrupting the balance (4 steps per instance, depth 8) | Clean; 70 interleavings explored, with `stale_snapshots > 0` and some folded lock-waits; stale-snapshot aborts are not reported as findings |
 
-<!-- ORCHESTRATOR: the counts/invariant ids above come from the examples agent's scenarios and host tests; confirm them against the integrated binary. -->
-
 Sample traces for `init` live at `scripts/fixtures/trace.txt` and `scripts/fixtures/trace.json`. `scripts/demo.sh` runs the demo (check → repro fails → fixed check clean), and `scripts/measure.sh` collects the measured numbers below.
 
 ## `init`: trace formats and invariant templates
@@ -342,9 +331,9 @@ Lines whose trimmed text starts with `--` or `#` are comments; blank lines are i
 
 Pipeline: parse & validate scenario → build one seeded WAL template DB in memory → serial oracle → enumerate bounded interleavings → shrink first failing schedule → emit standalone Python reproducer → verify it on stock SQLite via Python → report text/JSON, write `repro.py` only if verified, print replay token.
 
-**bsqlite in-process, two connections, MemFs.** `bsqlite` is a pure-Blood SQLite engine linked into the binary. `engine.create_template` writes `/bw-template.db` in an in-memory filesystem (`std.sys.MemFs`) with `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then the scenario's `schema` and `data`. Every schedule evaluates against a fresh copy at `/bw-run-<run_id>.db` with two fresh writer connections (`busy_timeout=0`, scratch `/`). In the CLI, all database scratch files stay in MemFs; host disk is used only for the scenario file, the `.blood/verify.py` probe, and the verified repro output. Both connections are closed on every path.
+**bsqlite in-process, two connections, MemFs.** `bsqlite` is a pure-Blood SQLite engine linked into the binary. `engine.create_template` writes `/bw-template.db` in an in-memory filesystem (`std.sys.MemFs`) with `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then the scenario's `schema` and `data`. Because bsqlite's `Database.close` does not checkpoint the WAL, the template builder runs `PRAGMA wal_checkpoint(TRUNCATE)` before closing, so the copied main-file bytes are self-contained. Every schedule evaluates against a fresh copy at `/bw-run-<run_id>.db` with two fresh writer connections (`busy_timeout=0`, scratch `/`). In the CLI, all database scratch files stay in MemFs; host disk is used only for the scenario file, the `.blood/verify.py` probe, and the verified repro output. Both connections are closed on every path.
 
-**Statement-level interleavings.** Each instance executes its template's steps in order. With `n0` and `n1` steps (depth `d = n0 + n1`), the explorer enumerates the canonical merges of the two sequences, `C(n0+n1, n0)` candidates, in deterministic order, stopping after `max_schedules`. Each step is classified by its leading keyword (after whitespace/comments, case-insensitive): `SELECT`/`WITH`/`VALUES` (and row-producing `PRAGMA`) are row-returning; everything else is not (`INSERT ... RETURNING` is executed without capture). Transaction state, read/write state, and the current lock holder are tracked per connection. A step whose guard is false is recorded as `skipped` and its SQL does not run.
+**Statement-level interleavings.** Each instance executes its template's steps in order. With `n0` and `n1` steps (depth `d = n0 + n1`), the explorer enumerates the canonical merges of the two sequences, `C(n0+n1, n0)` candidates, in deterministic order, stopping after `max_schedules`. Each step is classified by its leading keyword (after whitespace/comments, case-insensitive): `SELECT`/`WITH`/`VALUES` are row-returning; everything else is not (`INSERT ... RETURNING` is executed without capture, and `PRAGMA` is executed through `exec` with result rows discarded because the locked bsqlite 0.0.19 package rejects `PRAGMA` through its query API). Transaction state, read/write state, and the current lock holder are tracked per connection. A step whose guard is false is recorded as `skipped` and its SQL does not run.
 
 **Folded lock-waits vs. stale snapshots.** This is the engine's concurrency model:
 
@@ -373,9 +362,10 @@ Only a `Completed` candidate (both connections out of transactions) has its inva
 - **Static statement-level interleavings within your model.** Steps are atomic at SQL statement boundaries; there are no thread timings, preemptions inside statements, or concurrent effects outside the two modeled templates. If your scenario's templates, guards, parameters, or invariants do not capture the behavior, bloodwitness cannot find the bug. Single-statement bugs and multi-statement logic split across more than two connections are out of scope.
 - **Single-process WAL, exactly two connections.** It checks schedules over two `bsqlite` connections in one process using an in-memory filesystem; there is no cross-process locking, no multiple threads, and no more or fewer than 2 instances. Emitted reproducers use `busy_timeout=0` and `timeout=0.0`.
 - **Lock-wait folding models busy-wait/retry, not a bare zero-timeout app.** Lock-acquisition `.Busy` (such as contended `BEGIN IMMEDIATE` or an autocommit write) is folded into the equivalent post-commit ordering. A bare `busy_timeout=0` application would instead see an immediate `database is locked` error; that error is not what the folded model reports as a bug. Stale-snapshot `.Busy` after a read in a `DEFERRED` transaction is terminal and rolled back; it is counted in `stale_snapshots` and **not reported as a finding**, even though a stock app would receive `SQLITE_BUSY_SNAPSHOT` (extended code 517). Retry-policy correctness and stale-snapshot aborts are not findings in v0.1.
-- **bsqlite SQL subset.** bsqlite is a pure-Blood SQLite implementation, not the C SQLite library. Unsupported features include `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `GLOB`/`REGEXP`/`MATCH`, custom collations, most virtual tables (only external-content FTS5 with the default `unicode61` tokenizer and the built-in `json_each`/`json_tree` table-valued functions), UTF-16, evaluating `VIRTUAL` columns, and general correlated subqueries beyond plain per-row SELECT projections. Writes refuse expression indexes, non-FTS5 virtual tables, and auto-vacuum; schema format 4 and UTF-8 are required. Unsupported SQL produces a diagnostic, never a silent skip. See [docs/BSQLITE-NOTES.md](docs/BSQLITE-NOTES.md) for measured probe notes.
+- **bsqlite SQL subset.** bsqlite is a pure-Blood SQLite implementation, not the C SQLite library. Unsupported features include `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `GLOB`/`REGEXP`/`MATCH`, custom collations, most virtual tables (only external-content FTS5 with the default `unicode61` tokenizer and the built-in `json_each`/`json_tree` table-valued functions), UTF-16, evaluating `VIRTUAL` columns, and general correlated subqueries beyond plain per-row SELECT projections. Writes refuse expression indexes, non-FTS5 virtual tables, and auto-vacuum; schema format 4 and UTF-8 are required. `PRAGMA` steps run through `exec` and discard rows; `PRAGMA foreign_keys` defaults OFF on each connection and is not carried into evaluation connections from the template; `CURRENT_TIMESTAMP` uses bsqlite's fixed clock (`2026-12-15 16:00:00`) rather than stock wall time. Unsupported SQL produces a diagnostic, never a silent skip. See [docs/BSQLITE-NOTES.md](docs/BSQLITE-NOTES.md) for measured probe notes and [tests/host/probe_bsqlite_semantics.py](tests/host/probe_bsqlite_semantics.py) for the stock-SQLite side of the probe.
 - **Heuristic `.Busy` classification, verified on stock SQLite.** bsqlite has a single `.Busy` error without extended error codes, so classifying a `.Busy` as a lock wait versus a stale snapshot is inferred from statement context and tracked transaction state. Every reported finding is therefore re-verified on stock SQLite through Python before it is reported; unverified candidates exit 2 and are not reported as findings. Stock verification requires a local `python3` (or `--python`); if it is missing, the run errors with exit 2. No network is used.
-- **Minimal scenario language.** Guards are integer-only (`i64`); `save` stores the first cell of the first row (must be a non-NULL integer); parameters and expected values are int, str, or null (no floats/bools); placeholders are positional `?` only; there is no SQL parsing beyond leading-keyword statement classification and placeholder counting; `INSERT ... RETURNING` does not capture values; `save` is only allowed on row-returning steps.
+- **Protective constraints preempt findings.** A schema `CHECK` or `UNIQUE` constraint can reject the racing write before an invariant is violated; the engine records that candidate as a constraint failure (`TxFailed`), not a finding. Both bsqlite and stock SQLite agree on this behavior (for example `CHECK` gives `SQLITE_CONSTRAINT_CHECK`). Bundled buggy examples therefore omit protective constraints; add them when you want to check that the constraint holds under concurrency.
+- **Minimal scenario language.** Guards are integer-only (`i64`); `save` stores the first cell of the first row (must be a non-NULL integer); parameters and expected values are int, str, or null (no floats/bools); placeholders are positional `?` only (the locked bsqlite package accepts `?NNN`/named placeholders, but the scenario format does not expose them); there is no SQL parsing beyond leading-keyword statement classification and placeholder counting; `INSERT ... RETURNING` does not capture values; `save` is only allowed on row-returning steps.
 - **Shrinker is greedy and local.** It removes actions from the first failing schedule; it does not minimize SQL text, parameters, or seed data, and it does not search globally for the smallest schedule. Minimality is defined with respect to the first violated invariant id; other violated invariants in the final schedule are still emitted and checked by `repro.py`, and stock verification requires the expected id to appear.
 - **Not a general database or distributed-systems tool.** No Postgres/MySQL/other engines, no Adya/Elle-style classification, no distributed systems, no migrations as a headline feature, no SimFs/DST or WAL-engine simulation, no TUI, no sync engine, no security/audit claims, no crypto/TLS, and no production claims.
 
@@ -397,26 +387,27 @@ Explicit non-goals:
 
 ## Measured numbers
 
-<!-- ORCHESTRATOR: MEASURED placeholders below must be filled from the integrated release build on the build host; do not invent numbers. Replace each MEASURED comment with the measured value and how it was obtained. -->
+Measured on the build host with the release binary from this tree. `bash scripts/measure.sh` runs the same measurements (medians over three separate invocations are shown below; individual runs vary by a few tenths of a millisecond). Timings include process startup where marked "wall"; "in-process" is the `timing` block in `--json`.
 
 | Metric | Measured value | How to reproduce |
 |---|---|---|
-| Platform | <!-- MEASURED: OS and CPU, e.g. output of `uname -sm` plus CPU model --> | `uname -sm` |
-| Blood toolchain | <!-- MEASURED: `blood --version` output --> | `blood --version` |
-| Stock SQLite (Python) | <!-- MEASURED: `python3 --version` and `sqlite3.sqlite_version` --> | `python3 -c 'import sqlite3, sys; print(sys.version.split()[0], sqlite3.sqlite_version)'` |
-| Release binary size | <!-- MEASURED: size of `./bloodwitness` in bytes and MiB (`scripts/measure.sh` emits `binary_size_bytes`) --> | `bash scripts/measure.sh` or `ls -l bloodwitness` |
-| Startup (`--version` / `--help` wall time) | <!-- MEASURED: median wall time for `--version` (`scripts/measure.sh` emits `version_startup_ms`) --> | `bash scripts/measure.sh` |
-| `check examples/booking.toml` runtime | <!-- MEASURED: end-to-end wall time including stock Python verification (`scripts/measure.sh` emits `check_booking_wall_ms` and reported `elapsed_ms`) --> | `bash scripts/measure.sh` or `time ./bloodwitness check examples/booking.toml` |
-| Schedules/sec | <!-- MEASURED: from JSON `timing.schedules_per_sec` or explored / elapsed_ms (`scripts/measure.sh` emits `check_booking_reported_schedules_per_sec` and `check_fixed_reported_schedules_per_sec`) --> | `bash scripts/measure.sh` or `./bloodwitness check examples/booking_fixed.toml --json` |
+| Platform | Linux x86_64, AMD Ryzen 7 8745HS (16 logical CPUs), Clang 23.1.5 | `uname -sm`; `lscpu`; `clang --version` |
+| Blood toolchain | `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)` | `blood --version` |
+| Stock SQLite (Python) | Python 3.14.10, `sqlite3` 3.54.1 | `python3 -c 'import sqlite3, sys; print(sys.version.split()[0], sqlite3.sqlite_version)'` |
+| Release binary size | 6,211,400 bytes (5.92 MiB) | `ls -l bloodwitness`; `scripts/measure.sh` |
+| Startup (`--version`) | median 0.74 ms wall (three runs: 0.62, 0.74, 0.83 ms) | `scripts/measure.sh`; `time ./bloodwitness --version` |
+| `check examples/booking.toml` | median 36.0 ms wall end-to-end (35.4, 36.0, 37.5 ms) including Python stock verification; median 3.03 ms in-process explorer time (2.81, 3.03, 3.44 ms) | `scripts/measure.sh`; `time ./bloodwitness check examples/booking.toml` |
+| `check examples/booking_fixed.toml` | median 9.5 ms wall (9.0, 9.5, 10.4 ms); median 7.62 ms in-process (6.86, 7.62, 8.33 ms) | `scripts/measure.sh` |
+| Schedules/sec | booking: median 1,981 in-process schedules/sec (1,743–2,138; 167/s wall including stock verification). booking_fixed: median 9,192 in-process schedules/sec (8,402–10,204; 7,405/s wall) | `scripts/measure.sh`; `timing.schedules_per_sec` in `--json` |
 
-No measured performance claims appear anywhere else in this README until these placeholders are replaced.
+The shipped buggy booking check runs in about 36 ms end-to-end on this machine (the target was under 5 s), of which roughly 30 ms is spawning local Python to verify `repro.py` on stock SQLite. These are measurements on one machine, not general performance guarantees.
 
 ## Roadmap: remaining work (30 days)
 
-This is planned, unfinished work — not a description of what v0.1 does today. No launch or announcement work is part of this repository/session.
+The v0.1 vertical slice described in this README is built and verified in this session. This is the remaining planned work — not a description of what v0.1 does today. No launch or announcement work is part of this repository.
 
-- **Days 1–5 — polish and host alpha.** Integrate the parallel modules; replace transcript and measurement placeholders with real output; harden CLI/report/JSON diagnostics and error messages; finish host tests and `docs/VERIFICATION.md`; fix integration bugs and edge cases.
-- **Days 6–12 — credibility and external schema trials.** Trial 3–5 external or realistic SQLite schemas beyond the bundled examples; record bsqlite subset/behavior findings in `docs/BSQLITE-NOTES.md`; model retry policies explicitly (stale-snapshot/`BEGIN IMMEDIATE` guidance and retry support); apply the kill/park rule if bsqlite rejects 2 of 3–4 realistic schemas with no workaround or findings fail stock verification.
+- **Days 1–5 — v0.1 vertical slice (done in this session).** Scenario format, bsqlite two-connection engine, folded lock-wait/stale-snapshot handling, serial oracle, bounded exploration, greedy shrink, replay token, stock-verified `repro.py`, `init`, CLI/JSON, Blood + host tests, realistic scenarios, docs. Remaining polish: broaden adversarial edge-case tests beyond the initial suite and tighten diagnostics found by external trials.
+- **Days 6–12 — credibility and external schema trials.** Trial 3–5 external or realistic SQLite schemas beyond the bundled examples; record bsqlite subset/behavior findings in [docs/BSQLITE-NOTES.md](docs/BSQLITE-NOTES.md); model retry policies explicitly (stale-snapshot/`BEGIN IMMEDIATE` guidance and retry support); handle `PRAGMA foreign_keys` per evaluation connection if scenarios need it; apply the kill/park rule if bsqlite rejects 2 of 3–4 realistic schemas with no workaround or findings fail stock verification.
 - **Days 13–18 — agent loop and GitHub Action.** Validate the agent skill in real coding-agent workflows; ship and verify a GitHub Action (the workflow in `.github/workflows/ci.yml` is an unverified example); polish `init` and invariant templates for the 5-minute authoring path.
 - **Days 19–30 — demo and external validation.** Record the 90-second demo; run 3–5 external schema trials aiming for at least one new stock-reproducible bug or substantive issue; decide whether to continue based on external validation. No launch/announcement work is included here.
 
@@ -439,7 +430,7 @@ blood lint
 python3 tests/host/run_host_tests.py
 ```
 
-`run_host_tests.py` discovers and runs every `tests/host/test_*.py` (optionally pass module names, e.g. `python3 tests/host/run_host_tests.py test_stock_repro`). Individual files are also runnable directly (for example `python3 tests/host/test_stock_repro.py`, which needs no binary). Host tests use Python 3.11+ (`tomllib`) and stock `sqlite3`; they use no network. [docs/VERIFICATION.md](docs/VERIFICATION.md) records verification results and [docs/BSQLITE-NOTES.md](docs/BSQLITE-NOTES.md) records bsqlite probe findings<!-- ORCHESTRATOR: verify these docs exist after integration and confirm `run_host_tests.py` picks up probe/verifier test files. -->. CI (`.github/workflows/ci.yml`) runs `blood check`, `blood lint`, `blood test`, `blood build --release`, host tests, and example checks. `scripts/demo.sh` runs the demo and `scripts/measure.sh` collects timings.
+`run_host_tests.py` discovers and runs every `tests/host/test_*.py` (optionally pass module names, e.g. `python3 tests/host/run_host_tests.py test_stock_repro`). Individual files are also runnable directly (for example `python3 tests/host/test_stock_repro.py`, which needs no binary). Host tests use Python 3.11+ (`tomllib`) and stock `sqlite3`; they use no network. [docs/VERIFICATION.md](docs/VERIFICATION.md) records the independent verification checklist and results, and [docs/BSQLITE-NOTES.md](docs/BSQLITE-NOTES.md) records bsqlite probe findings. The stock-SQLite semantics probe is a standalone script: `python3 tests/host/probe_bsqlite_semantics.py`. CI (`.github/workflows/ci.yml`) runs `blood check`, `blood lint`, `blood test`, `blood build --release`, host tests, and example checks. `scripts/demo.sh` runs the demo and `scripts/measure.sh` collects timings.
 
 ## Repository layout
 
@@ -470,5 +461,3 @@ bloodwitness/
 ├── skills/bloodwitness/SKILL.md # copy-paste agent skill
 └── .github/workflows/ci.yml   # example CI workflow (no publishing)
 ```
-
-<!-- ORCHESTRATOR: verify the repository layout above against the integrated tree (examples/oversell*, ledger*, job_queue*, stale_snapshot.toml; templates/invariants/*; scripts/demo.sh; docs/BSQLITE-NOTES.md; docs/VERIFICATION.md; tests/host/*). -->
