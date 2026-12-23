@@ -1208,3 +1208,13 @@ test "PRAGMA foreign_keys in schema needs an explicit connection setting" {
         assert accepts(with_schema(sql, ""))
     }
 }
+
+test "split_script separates statements but not triggers, literals, or comments" {
+    let parts: Vec<str> = split_script("-- head; er\nCREATE TABLE a(x TEXT DEFAULT ';');\n\nCREATE TEMP TRIGGER t AFTER INSERT ON a BEGIN\n  UPDATE a SET x = CASE WHEN 1 THEN 'END;' END;\n  DELETE FROM a;\nEND;\n;INSERT INTO a VALUES ('b') /* ; */")
+    assert parts.len() == 3
+    assert parts[0] == "CREATE TABLE a(x TEXT DEFAULT ';')"
+    assert parts[1].starts_with("CREATE TEMP TRIGGER")
+    assert parts[1].ends_with("DELETE FROM a;\nEND")
+    assert parts[2].starts_with("INSERT INTO a")
+    assert split_script(" -- nothing\n").len() == 0
+}

@@ -1,0 +1,27 @@
+# Invariant snippet: a parent never has more rows than its limit (coupon uses, seats, slots).
+#
+# Copy the active [[invariants]] table below into your scenario and replace the
+# placeholders. Comments above and below are ignored by TOML parsers.
+#
+# Placeholders:
+#   <parents>    table with the limit, keyed by id (for example: events)
+#   <limit>      its limit column (for example: seats)
+#   <rows>       table with one row per use (for example: tickets)
+#   <parent_id>  column of <rows> that refers to <parents>.id (for example: event_id)
+#
+# Concrete example:
+#
+# [[invariants]]
+# id = "seats_respected"
+# description = "An event never sells more tickets than it has seats."
+# sql = "SELECT e.id FROM events e JOIN tickets t ON t.event_id = e.id GROUP BY e.id HAVING count(*) > e.seats"
+# kind = "empty"
+#
+# Count the rows, not a stored counter: a lost update leaves the counter too low, so
+# "used <= max_uses" can hold while the limit was exceeded.
+
+[[invariants]]
+id = "limit_respected"
+description = "Placeholder: replace <parents>, <limit>, <rows>, and <parent_id> so the number of rows stays within the limit."
+sql = "SELECT p.id FROM <parents> p JOIN <rows> r ON r.<parent_id> = p.id GROUP BY p.id HAVING count(*) > p.<limit>"
+kind = "empty"

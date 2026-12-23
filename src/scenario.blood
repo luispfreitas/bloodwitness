@@ -330,11 +330,13 @@ priv fn ident_text(sql: str, start: u64, end: u64) -> str {
     sql[start..end].clone()
 }
 
-/// True when a script sets `PRAGMA foreign_keys`. That setting belongs to the connection
-/// that runs it, so in `schema` or `data` it never reaches the modelled connections.
-priv fn sets_foreign_keys(sql: str) -> bool {
+/// The value a script gives `PRAGMA foreign_keys`, or `.None` when it does not set it. The
+/// last one wins. That setting belongs to the connection that runs it, so in `schema` or
+/// `data` it never reaches the modelled connections.
+pub fn foreign_keys_setting(sql: str) -> Option<bool> {
     let b: [u8] = sql
     let n: u64 = b.len
+    let found: Option<bool> = .None
     let i: u64 = skip_sql_ws_comments(sql, 0u64)
     while i < n {
         let c: u8 = b[i]
@@ -352,14 +354,78 @@ priv fn sets_foreign_keys(sql: str) -> bool {
                     i = skip_sql_ws_comments(sql, name_end)
                 }
                 if i < n && (b[i] == '=' || b[i] == '(') && kw_eq(ident_text(sql, name_start, name_end), "foreign_keys") {
-                    return true
+                    let value_start: u64 = skip_sql_ws_comments(sql, i + 1u64)
+                    let value_end: u64 = skip_ident(b, value_start)
+                    let value: str = ident_text(sql, value_start, value_end)
+                    found = .Some(kw_eq(value, "ON") || kw_eq(value, "TRUE") || kw_eq(value, "YES") || value == "1")
+                    i = skip_sql_ws_comments(sql, value_end)
                 }
             }
         } else {
             i = skip_sql_ws_comments(sql, i + 1u64)
         }
     }
-    false
+    found
+}
+
+/// Number of `?` placeholders in one statement, or `.None` when `validate_sql` rejects it.
+pub fn placeholder_count(sql: str) -> Option<u64> {
+    try {
+        Option.Some(validate_sql(sql, "statement")?)
+    } catch {
+        model.Error.Message { .. } => .None,
+    }
+}
+
+/// Split a script into statements, without their closing `;`. Semicolons in literals and
+/// comments do not count. As in `sqlite3_complete`, a `CREATE TRIGGER` ends at `; END ;`.
+pub fn split_script(sql: str) -> Vec<str> {
+    let b: [u8] = sql
+    let n: u64 = b.len
+    let out: Vec<str> = Vec.new()
+    let start: u64 = skip_sql_ws_comments(sql, 0u64)
+    let i: u64 = start
+    let words: u64 = 0u64
+    let is_create: bool = false
+    let is_trigger: bool = false
+    let after_semi: bool = false
+    let after_end: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if c == ';' {
+            if !is_trigger || after_end {
+                if i > start { out.push(sql[start..i].clone()) }
+                start = skip_sql_ws_comments(sql, i + 1u64)
+                i = start
+                words = 0u64
+                is_create = false
+                is_trigger = false
+                after_semi = false
+                after_end = false
+                continue
+            }
+            after_semi = true
+            i = skip_sql_ws_comments(sql, i + 1u64)
+            continue
+        }
+        let end: u64 = skip_ident(b, i)
+        if end > i {
+            let word: str = sql[i..end].clone()
+            after_end = after_semi && kw_eq(word, "END")
+            if words == 0u64 { is_create = kw_eq(word, "CREATE") }
+            // CREATE [TEMP | TEMPORARY] TRIGGER
+            if is_create && (words == 1u64 || words == 2u64) && kw_eq(word, "TRIGGER") { is_trigger = true }
+            words += 1u64
+        } else {
+            after_end = false
+            words += 1u64
+            end = i + 1u64
+        }
+        after_semi = false
+        i = skip_sql_ws_comments(sql, end)
+    }
+    if start < n { out.push(sql[start..n].trim().clone()) }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -802,7 +868,7 @@ priv fn parse_root(root: toml.Value) -> model.Scenario fails { model.Error } {
 
     let conn_res: (model.Connection, bool) = parse_connection(root.get("connection"))?
     let (connection, fk_given) = conn_res
-    if !fk_given && (sets_foreign_keys(schema) || sets_foreign_keys(data)) {
+    if !fk_given && (foreign_keys_setting(schema).is_some() || foreign_keys_setting(data).is_some()) {
         fail .Message {
             msg: "scenario: PRAGMA foreign_keys in schema/data applies only to the setup connection, not to the instances; set foreign_keys = true (or false) under [connection]"
         }

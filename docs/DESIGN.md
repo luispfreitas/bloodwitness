@@ -140,7 +140,9 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
   `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then `PRAGMA foreign_keys=ON` or
   `OFF` from `s.connection.foreign_keys`, then `s.schema_sql`, then
   `s.data_sql` (non-empty parts). Any SQLite error becomes a `model.Error.Message` with
-  the stage (`schema`, `data`) and `bsqlite.error_text`. **Checkpoint before closing**:
+  the stage (`schema`, `data`), `bsqlite.error_text`, and an excerpt of the statement that
+  failed. bsqlite does not say which one it was, so on an error the script is run again
+  statement by statement on a scratch database. **Checkpoint before closing**:
   `bsqlite`'s `Database.close` does not checkpoint the WAL, so committed schema/data
   would otherwise live only in `-wal` and copying just the main file would fail. Execute
   `PRAGMA wal_checkpoint(TRUNCATE)` (stage `checkpoint`), then close the writer and return
@@ -181,6 +183,11 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
       blocked step while the other writer is still open): return `EvalOutcome.LockWait`
       for this candidate. Do not wait or retry inside the engine. The explorer folds this
       candidate into the equivalent post-commit order, which is enumerated separately.
+      This assumes that the application waits. With a busy timeout SQLite does wait, except
+      when the blocked transaction has already read: then its write fails at once. The
+      post-commit order of such a schedule is normally a stale-snapshot abort and is counted
+      there. It completes instead if the lock holder commits no change, so a schedule in which
+      the application gets "database is locked" can be missed (README, Limitations).
     - else if this connection is inside an explicit transaction and `has_read && !has_write`
       and the step is a write or `COMMIT`: this is a stale-snapshot abort
       (`SQLITE_BUSY_SNAPSHOT` in stock WAL mode). Best-effort `ROLLBACK`; return
@@ -346,7 +353,7 @@ stay in memory and only scenario input/output use host Fs! (Important for CLI.)
 ```
 bloodwitness check <scenario.toml> [--json] [--max-schedules N] [--repro PATH] [--python EXE]
 bloodwitness replay <scenario.toml> <token> [--json] [--repro PATH] [--python EXE]
-bloodwitness init <trace.txt|trace.json> [-o PATH] [--name NAME]
+bloodwitness init [<trace.txt|trace.json>] [--schema PATH] [--data PATH] [-o PATH] [--name NAME]
 bloodwitness --help | -h | --version | -V
 ```
 
@@ -382,7 +389,10 @@ Exit codes:
    `retry`, else `"bounded_clean"` if `report.bounded`, else `"clean"`; exit 0. The
    `stale_aborts` text report says how many schedules aborted, how to fix it, and how to set
    the policy; it says BOUNDED when the cap was hit, and JSON has `exploration.bounded`.
-6. `--json`: stdout must be a single valid JSON object and nothing else (diagnostics on
+6. While the scenario still has what `init` left to replace (the invariant `placeholder` with
+   `SELECT 0`, or `"TODO"` step params), `check` prints a warning on stderr that the result says
+   nothing about the application. Status, stdout, and exit code do not change.
+7. `--json`: stdout must be a single valid JSON object and nothing else (diagnostics on
    stderr only). Without `--json`: readable report on stdout; usage/errors on stderr.
 
 `replay` pipeline:
@@ -427,28 +437,46 @@ heading. For error output under `--json`:
 `{"tool":"bloodwitness","version":"0.1.0","status":"error","error":{"kind":"...","message":"..."}}`.
 JSON escaping must be correct (backslash, quote, control chars, newlines).
 
-`init`: `initcmd.render_scenario(trace_text, name) -> str fails { model.Error }` converts
-a simple trace into a scenario TOML template. Text trace format: one statement per line;
-optional connection/transaction label `T1:` / `T2:` (also accept `A:`, `B:`, `conn1:`,
-`conn2:`? Keep spec: `T1:` and `T2:` are the documented labels; a line without a label
-belongs to `T1`). Lines whose trimmed text starts with `--` or `#` are comments; blank
-lines ignored. JSON trace format (detected by first non-space char `[` or `{`): either an
-array of objects `[{"tx":"T1","sql":"..."}, ...]` (also accept keys `conn` or `t` and
-`stmt`/`statement`) or `{"statements":[...]}`. Error on empty trace or malformed JSON/entry.
-Infer templates: group statements by label in first-seen order; if only one label (or no
-labels) exists, emit one template (name `"tx"`) used by both instances; if two+ labels,
+`init`: `initcmd.render(input) -> str fails { model.Error }` writes a scenario TOML template
+from `Input { trace, schema, data, name }`. Main reads the files. The CLI needs a trace or
+`--schema`; either can be used without the other.
+
+- `--schema PATH` and `--data PATH` are SQL files that become the scenario's `schema` and `data`
+  unchanged, except that CRLF becomes LF and surrounding blank space is dropped. They are
+  written as a TOML multi-line literal (`'''`), or as an escaped string if the SQL contains
+  `'''` or control characters. An empty file is an error. Without them, `schema` and `data` are
+  placeholders commented `-- TODO`.
+- After writing the output, main loads an embedded schema and data in the engine (MemFs). If
+  that fails, it prints a warning with the engine's error on stderr. The output is kept and the
+  exit code stays 0, because that file is what the user has to edit.
+- `[connection]` is always written. `foreign_keys` is `false`, or the value that
+  `PRAGMA foreign_keys` has in the schema or else the data.
+- Without a trace there is one template `tx` with the placeholder step `SELECT 1`, used by the
+  instances `T1` and `T2`.
+- **The output always parses with `scenario.parse`.** Input for which that is impossible, such
+  as a statement with named placeholders, is an error (exit 2), and nothing is written.
+
+Text trace format: one statement per line;
+optional connection/transaction label `T1:` / `T2:` (`A:`, `B:`, `conn1:`, `conn2:` and similar
+work too; a line without a label belongs to `T1`). Lines whose trimmed text starts with `--` or
+`#` are comments; blank lines ignored. JSON trace format (detected by first non-space char `[`
+or `{`): either an array of objects `[{"tx":"T1","sql":"..."}, ...]` (also accept keys `conn` or
+`t` and `stmt`/`statement`) or `{"statements":[...]}`. Error on empty trace or malformed
+JSON/entry. Infer templates: group statements by label in first-seen order; if only one label
+(or no labels) exists, emit one template (name `"tx"`) used by both instances; if two+ labels,
 emit one template per label (sanitized name e.g. `t1`, `t2`) and one matching instance each.
-If exactly two labels have identical ordered SQL, merge into one template with two
-instances (nice-to-have). Preserve statement order, strip surrounding whitespace. Each step
-gets `id = "s0"`, `id = "s1"`, ...; no guards/saves. Schema/data are editable placeholders
-commented `-- TODO`. Invariants: always include one active trivial placeholder
+The instances of the third and later labels are commented out, because a scenario has exactly
+two. If exactly two labels have identical ordered SQL, merge into one template with two
+instances. Preserve statement order, strip surrounding whitespace. Each step
+gets `id = "s0"`, `id = "s1"`, ...; no guards/saves. A step with `?` placeholders gets `params`
+with one `"TODO"` for each. Invariants: always include one active trivial placeholder
 `id = "placeholder"`, `sql = "SELECT 0"`, `expected = 0`, description explaining it must
 be replaced, plus commented examples for duplicate check / value non-negative / balance
-preserved. `[limits]` defaults written explicitly. Output must parse with
-`scenario.parse`. TOML string quoting must escape backslashes/quotes/newlines correctly
-(prefer TOML literal strings or escaped basic strings). Main handles `-o PATH` (create
+preserved / stored total matches its rows. `[limits]` defaults written explicitly. TOML string
+quoting must escape backslashes/quotes/newlines correctly. Main handles `-o PATH` (create
 parent dirs if needed) and stdout otherwise, `--name NAME` override; default name derived
-from trace filename stem (lowercase alnum/underscore; fallback `trace`).
+from the trace filename stem, or the schema's without a trace (lowercase alnum/underscore;
+fallback `trace`).
 
 ## 6. Ownership map for parallel agents
 

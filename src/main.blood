@@ -2,7 +2,7 @@ namespace bloodwitness
 
 pub const VERSION: str = "bloodwitness 0.1.0"
 
-priv const HELP: str = "bloodwitness 0.1.0 - bounded SQLite WAL concurrency witness\n\nUsage:\n  bloodwitness check <scenario.toml> [--json] [--max-schedules N] [--repro PATH] [--python EXE]\n  bloodwitness replay <scenario.toml> <token> [--json] [--repro PATH] [--python EXE]\n  bloodwitness init <trace.txt|trace.json> [-o PATH] [--name NAME]\n  bloodwitness --help | -h | --version | -V\n\nCommands:\n  check    Run the serial oracle, explore bounded two-connection interleavings,\n           shrink a failing schedule, and verify the emitted Python reproducer\n           on stock sqlite3 before reporting a finding.\n  replay   Evaluate a bw1 replay token against the scenario and verify its\n           reproducer on stock sqlite3.\n  init     Convert a captured SQL trace (text or JSON) into a scenario TOML template.\n\nFlags:\n  --json             Emit a single JSON object on stdout (check and replay only).\n  --max-schedules N  Override scenario max_schedules (positive integer, capped at 100000).\n  --repro PATH       Repro output path (default: repro.py).\n  --python EXE       Python 3 executable for stock verification\n                     (default: $$BLOODWITNESS_PYTHON if set, else python3).\n  -o, --output PATH  Write init output to PATH instead of stdout.\n  --name NAME        Scenario name for init (default: derived from the trace filename).\n  --                 End flag parsing; remaining arguments are positional.\n  -h, --help         Show this help.\n  -V, --version      Print version.\n\nExit codes:\n  0  clean (no finding in explored bounded schedules) or init success\n  1  verified finding (check) or reproduced replay token\n  2  usage error, scenario/IO/runtime error, serial-oracle scenario bug,\n     or a candidate that did not reproduce on stock SQLite\n\nDocs: README.md\n"
+priv const HELP: str = "bloodwitness 0.1.0 - bounded SQLite WAL concurrency witness\n\nUsage:\n  bloodwitness check <scenario.toml> [--json] [--max-schedules N] [--repro PATH] [--python EXE]\n  bloodwitness replay <scenario.toml> <token> [--json] [--repro PATH] [--python EXE]\n  bloodwitness init [<trace.txt|trace.json>] [--schema PATH] [--data PATH] [-o PATH] [--name NAME]\n  bloodwitness --help | -h | --version | -V\n\nCommands:\n  check    Run the serial oracle, explore bounded two-connection interleavings,\n           shrink a failing schedule, and verify the emitted Python reproducer\n           on stock sqlite3 before reporting a finding.\n  replay   Evaluate a bw1 replay token against the scenario and verify its\n           reproducer on stock sqlite3.\n  init     Write a scenario TOML template from a schema file, a captured SQL trace\n           (text or JSON), or both. Replace its TODO parts before running check.\n\nFlags:\n  --json             Emit a single JSON object on stdout (check and replay only).\n  --max-schedules N  Override scenario max_schedules (positive integer, capped at 100000).\n  --repro PATH       Repro output path (default: repro.py).\n  --python EXE       Python 3 executable for stock verification\n                     (default: $$BLOODWITNESS_PYTHON if set, else python3).\n  --schema PATH      SQL file that init embeds as the scenario schema; with it the trace\n                     is optional. From a database: sqlite3 app.db '.schema --nosys'\n  --data PATH        SQL file that init embeds as the seed data.\n  -o, --output PATH  Write init output to PATH instead of stdout.\n  --name NAME        Scenario name for init (default: derived from the trace or\n                     schema filename).\n  --                 End flag parsing; remaining arguments are positional.\n  -h, --help         Show this help.\n  -V, --version      Print version.\n\nExit codes:\n  0  clean (no finding in explored bounded schedules) or init success\n  1  verified finding (check) or reproduced replay token\n  2  usage error, scenario/IO/runtime error, serial-oracle scenario bug,\n     or a candidate that did not reproduce on stock SQLite\n\nDocs: README.md\n"
 
 priv struct CmdError {
     kind: str,
@@ -26,7 +26,9 @@ priv struct ReplayOpts {
 }
 
 priv struct InitOpts {
-    trace_path: str,
+    trace_path: Option<str>,
+    schema_path: Option<str>,
+    data_path: Option<str>,
     output: Option<str>,
     name: Option<str>,
 }
@@ -312,6 +314,8 @@ priv fn parse_replay_opts(args: Vec<str>, default_python: str) -> ReplayOpts fai
 }
 
 priv fn parse_init_opts(args: Vec<str>) -> InitOpts fails { CmdError } {
+    let schema_path: Option<str> = Option.None
+    let data_path: Option<str> = Option.None
     let output: Option<str> = Option.None
     let name: Option<str> = Option.None
     let positional: Vec<str> = Vec.new()
@@ -322,7 +326,7 @@ priv fn parse_init_opts(args: Vec<str>) -> InitOpts fails { CmdError } {
         if !end_flags && a == "--" {
             end_flags = true
             i += 1
-        } else if !end_flags && (a == "-o" || a == "--output") {
+        } else if !end_flags && (a == "-o" || a == "--output" || a == "--schema" || a == "--data") {
             if i + 1u64 >= args.len() {
                 fail CmdError { kind: "usage", msg: "${a} requires a PATH value" }
             }
@@ -330,7 +334,13 @@ priv fn parse_init_opts(args: Vec<str>) -> InitOpts fails { CmdError } {
             if v.len() == 0u64 {
                 fail CmdError { kind: "usage", msg: "${a} requires a non-empty PATH value" }
             }
-            output = Option.Some(v)
+            if a == "--schema" {
+                schema_path = Option.Some(v)
+            } else if a == "--data" {
+                data_path = Option.Some(v)
+            } else {
+                output = Option.Some(v)
+            }
             i += 2
         } else if !end_flags && a == "--name" {
             if i + 1u64 >= args.len() {
@@ -349,24 +359,54 @@ priv fn parse_init_opts(args: Vec<str>) -> InitOpts fails { CmdError } {
             i += 1
         }
     }
-    if positional.len() == 0u64 {
-        fail CmdError { kind: "usage", msg: "init: missing <trace.txt|trace.json> argument" }
+    if positional.len() == 0u64 && schema_path is .None {
+        fail CmdError { kind: "usage", msg: "init: missing <trace.txt|trace.json> argument (or pass --schema PATH to start without a trace)" }
     }
     if positional.len() > 1u64 {
         fail CmdError { kind: "usage", msg: "init: unexpected argument '${positional[1]}'" }
     }
-    InitOpts { trace_path: positional[0].clone(), output, name }
+    let trace_path: Option<str> = if positional.len() > 0u64 { Option.Some(positional[0].clone()) } else { Option.None }
+    InitOpts { trace_path, schema_path, data_path, output, name }
 }
 
 // ---------------------------------------------------------------------------
 // check
 // ---------------------------------------------------------------------------
 
+/// What `init` left for the user to replace and is still there. Such a scenario runs, and
+/// usually comes out clean, without checking anything about the application.
+priv fn placeholder_warning(s: model.Scenario) -> Option<str> {
+    let left: str = ""
+    for inv in s.invariants {
+        if inv.id == "placeholder" && inv.sql == "SELECT 0" { left = "the invariant \"placeholder\"" }
+    }
+    let todo: u64 = 0
+    let marker: model.ParamValue = .Str { v: "TODO" }
+    for tpl in s.templates {
+        for step in tpl.steps {
+            if step.params is .Some(params) {
+                for p in params {
+                    if p is .Literal { value } && value == marker { todo += 1u64 }
+                }
+            }
+        }
+    }
+    if todo > 0u64 {
+        if left.len() > 0u64 { left.push(" and ") }
+        left.push("$todo \"TODO\" step param(s)")
+    }
+    if left.len() == 0u64 { return Option.None }
+    Option.Some("this scenario still has $left from init; the result says nothing about your application until they are replaced")
+}
+
 priv fn check_core(opts: CheckOpts) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CmdError } {
     let s: model.Scenario = try {
         scenario.load(opts.scenario_path)?
     } catch {
         model.Error.Message { msg } => fail CmdError { kind: "scenario", msg: msg.clone() },
+    }
+    if placeholder_warning(s) is .Some(msg) {
+        let _ = write_stderr("bloodwitness: warning: $msg")
     }
     let r: model.CheckReport = try {
         provide { std.sys.MemFs } {
@@ -572,23 +612,50 @@ priv fn default_name_from_path(path: str) -> str {
     cleaned[first..last].clone()
 }
 
+priv fn read_optional(path: Option<str>) -> Option<str> needs { std.sys.Fs } fails { CmdError } {
+    if path is .Some(p) { Option.Some(read_text_host(p)?) } else { Option.None }
+}
+
+/// The reason the engine cannot load the scenario's schema and data, if any.
+priv fn load_problem(text: str) -> Option<str> {
+    try {
+        let s: model.Scenario = scenario.parse(text)?
+        provide { std.sys.MemFs } {
+            let _ = engine.create_template(s)?
+        }
+        Option.None
+    } catch {
+        model.Error.Message { msg } => Option.Some(msg.clone()),
+    }
+}
+
 priv fn init_core(opts: InitOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CmdError } {
-    let trace_text: str = read_text_host(opts.trace_path)?
+    let trace: Option<str> = read_optional(opts.trace_path)?
+    let schema: Option<str> = read_optional(opts.schema_path)?
+    let data: Option<str> = read_optional(opts.data_path)?
+    let has_sql: bool = schema.is_some() || data.is_some()
     let name: str = if opts.name is .Some(n) {
         n.clone()
+    } else if opts.trace_path is .Some(p) {
+        default_name_from_path(p)
     } else {
-        default_name_from_path(opts.trace_path)
+        default_name_from_path(opts.schema_path ?? "")
     }
     let rendered: str = try {
-        initcmd.render_scenario(trace_text, name)?
+        initcmd.render(initcmd.Input { trace, schema, data, name })?
     } catch {
         model.Error.Message { msg } => fail CmdError { kind: "init", msg: msg.clone() },
     }
     if opts.output is .Some(p) {
         write_file(p, rendered)?
-        return 0u8
+    } else if !write_stdout(rendered) {
+        return 2u8
     }
-    if write_stdout(rendered) { 0u8 } else { 2u8 }
+    // The file is written either way: the SQL in it is what the user has to edit.
+    if has_sql && load_problem(rendered) is .Some(msg) {
+        let _ = write_stderr("bloodwitness: warning: check cannot load this schema and data yet: $msg")
+    }
+    0u8
 }
 
 // ---------------------------------------------------------------------------

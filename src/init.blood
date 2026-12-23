@@ -13,7 +13,17 @@ priv struct LabelGroup {
     sqls: Vec<str>,
 }
 
-/// Convert a captured SQL trace (simple text or JSON) into a scenario TOML document.
+/// What `init` starts from. `trace` may be absent when `schema` is given.
+pub struct Input {
+    trace: Option<str>,
+    /// SQL files embedded as they are in the scenario's `schema` and `data`.
+    schema: Option<str>,
+    data: Option<str>,
+    name: str,
+}
+
+/// Write a scenario TOML document from a SQL trace (simple text or JSON), SQL files, or both.
+/// The result always parses with `scenario.parse`; input that cannot is an error.
 ///
 /// Text traces contain one SQL statement per line:
 ///   - an optional connection/transaction label prefix `Name:` (`T1:` / `T2:` are the
@@ -28,16 +38,36 @@ priv struct LabelGroup {
 ///     `t` (string or number) and SQL keys `sql`, `stmt`, `statement` are accepted.
 ///   - an object wrapper: `{"statements":[...]}` with the same entry shape.
 ///
+/// Without a trace, one template `tx` with a placeholder step is used by `T1` and `T2`.
+///
 /// Template inference:
 ///   - one label (or unlabeled/only `T1`): one template `tx` used by both `T1` and `T2`.
 ///   - exactly two labels with identical ordered SQL: merged into one template `tx`
 ///     with one instance per label.
 ///   - two or more labels otherwise: one template per sanitized label (`t1`, `t2`, ...)
-///     and one instance per label, all in first-seen order.
+///     and one instance per label, all in first-seen order. A scenario has exactly two
+///     instances, so those of the third and later labels are commented out.
 ///
-/// The generated document uses an active harmless placeholder invariant (`SELECT 0`
-/// expected to be 0) and commented examples for real invariants.
-pub fn render_scenario(trace_text: str, name: str) -> str fails { model.Error } {
+/// A step with `?` placeholders gets one "TODO" param for each. The document also has an
+/// active harmless placeholder invariant (`SELECT 0` expected to be 0) and commented
+/// examples for real invariants. `check` warns while any of these are left.
+pub fn render(input: Input) -> str fails { model.Error } {
+    if input.schema is .Some(text) && text.trim().len() == 0 { fail .Message { msg: "the schema file is empty" } }
+    if input.data is .Some(text) && text.trim().len() == 0 { fail .Message { msg: "the data file is empty" } }
+    let groups: Vec<LabelGroup> = match input.trace {
+        .Some(text) => group_statements(parse_trace(text)?),
+        .None => [LabelGroup { key: "t1", display: "T1", sqls: ["SELECT 1"] }],
+    }
+    let out: str = emit_scenario(groups, input)?
+    try {
+        let _ = scenario.parse(out)?
+    } catch {
+        model.Error.Message { msg } => fail .Message { msg: "cannot write a valid scenario from this input: $msg" }
+    }
+    out
+}
+
+priv fn parse_trace(trace_text: str) -> Vec<TraceStmt> fails { model.Error } {
     let trimmed: str = trace_text.trim()
     if trimmed.len() == 0 {
         fail .Message { msg: "empty trace: provide at least one SQL statement" }
@@ -51,8 +81,7 @@ pub fn render_scenario(trace_text: str, name: str) -> str fails { model.Error } 
     if stmts.len() == 0 {
         fail .Message { msg: "empty trace: no SQL statements found" }
     }
-    let groups: Vec<LabelGroup> = group_statements(stmts)
-    emit_scenario(groups, name)?
+    stmts
 }
 
 // ---------------------------------------------------------------------------
@@ -351,24 +380,61 @@ priv fn toml_quote(s: str) -> str {
     out
 }
 
+/// Quote a whole SQL file so that it stays readable: a TOML multi-line literal, which needs
+/// no escaping, or a one-line basic string when the text cannot be written that way.
+priv fn toml_sql_block(sql: str) -> str {
+    let text: str = sql.replace("\r\n", "\n").trim().clone()
+    let plain: bool = !text.contains("'''")
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if (b < 0x20u8 && b != '\n' && b != '\t') || b == 0x7fu8 { plain = false }
+    }
+    if plain { "'''\n$text\n'''" } else { toml_quote(text) }
+}
+
 priv fn push_template(mut out: str, tname: str, sqls: Vec<str>) {
     out.push("[[templates]]\n")
     out.push("name = ${toml_quote(tname)}\n")
     out.push("steps = [\n")
     for j in 0..sqls.len() {
         let id: str = "s${j}"
-        out.push("  { id = ${toml_quote(id)}, sql = ${toml_quote(sqls[j])} },\n")
+        out.push("  { id = ${toml_quote(id)}, sql = ${toml_quote(sqls[j])}")
+        let count: u64 = scenario.placeholder_count(sqls[j]) ?? 0u64
+        if count > 0u64 {
+            out.push(", params = [\"TODO\"")
+            for _ in 1u64..count { out.push(", \"TODO\"") }
+            out.push("]")
+        }
+        out.push(" },\n")
     }
     out.push("]\n\n")
 }
 
-priv fn push_instance(mut out: str, iname: str, tname: str) {
-    out.push("[[instances]]\n")
-    out.push("name = ${toml_quote(iname)}\n")
-    out.push("template = ${toml_quote(tname)}\n\n")
+/// Write one instance, commented out when `active` is false.
+priv fn push_instance(mut out: str, iname: str, tname: str, active: bool) {
+    let c: str = if active { "" } else { "# " }
+    out.push("$c[[instances]]\n")
+    out.push("${c}name = ${toml_quote(iname)}\n")
+    out.push("${c}template = ${toml_quote(tname)}\n\n")
 }
 
-priv fn emit_scenario(groups: Vec<LabelGroup>, name: str) -> str fails { model.Error } {
+priv fn push_connection(mut out: str, input: Input) {
+    let fk: Option<bool> = .None
+    if input.schema is .Some(text) { fk = scenario.foreign_keys_setting(text) }
+    if fk is .None && input.data is .Some(text) { fk = scenario.foreign_keys_setting(text) }
+    out.push("[connection]\n")
+    if fk.is_some() {
+        out.push("# From PRAGMA foreign_keys in the SQL file. Check it against what the app sets on its connections.\n")
+    } else {
+        out.push("# Set to true if the app runs PRAGMA foreign_keys = ON. Off is SQLite's default.\n")
+    }
+    out.push("foreign_keys = ${fk ?? false}\n")
+    out.push("# When SQLite aborts a transaction that read before it wrote (\"database is locked\"): \"report\" it,\n")
+    out.push("# \"retry\" if the app restarts the whole transaction, or \"fail\" to make it a finding.\n")
+    out.push("on_stale_snapshot = \"report\"\n\n")
+}
+
+priv fn emit_scenario(groups: Vec<LabelGroup>, input: Input) -> str fails { model.Error } {
     if groups.len() == 0 {
         fail .Message { msg: "empty trace: no SQL statements found" }
     }
@@ -391,14 +457,10 @@ priv fn emit_scenario(groups: Vec<LabelGroup>, name: str) -> str fails { model.E
     } else {
         false
     }
-    let instance_count: u64 = if single || merged { 2u64 } else { groups.len() }
-    let total_depth: u64 = 0
-    if single || merged {
-        total_depth = groups[0].sqls.len() * 2u64
+    let total_depth: u64 = if single || merged {
+        groups[0].sqls.len() * 2u64
     } else {
-        for g in groups {
-            total_depth += g.sqls.len()
-        }
+        groups[0].sqls.len() + groups[1].sqls.len()
     }
     if total_depth > 24u64 {
         fail .Message {
@@ -420,40 +482,68 @@ priv fn emit_scenario(groups: Vec<LabelGroup>, name: str) -> str fails { model.E
         }
     }
 
-    let sc_name: str = sanitize_id(name, "trace", false)
-    let desc: str = "Generated from a SQL trace (${total_stmts} statements across ${instance_count} instances via ${groups.len()} template(s)); edit the TODO schema, data, and invariant placeholders before checking."
+    let sc_name: str = sanitize_id(input.name, "trace", false)
+    let desc: str = if input.trace.is_some() {
+        "Generated from a SQL trace ($total_stmts statement(s)); replace every TODO and the placeholder invariant before checking."
+    } else {
+        "Generated from a schema; replace every TODO and the placeholder invariant before checking."
+    }
 
     let out: str = ""
-    out.push("# bloodwitness scenario generated from a trace by `bloodwitness init`.\n")
-    out.push("# Review schema, data, templates, and invariants before running `bloodwitness check`.\n\n")
+    out.push("# bloodwitness scenario generated by `bloodwitness init`.\n")
+    out.push("# Replace every TODO and the placeholder invariant before running `bloodwitness check`.\n\n")
     out.push("version = 1\n")
     out.push("name = ${toml_quote(sc_name)}\n")
     out.push("description = ${toml_quote(desc)}\n\n")
 
-    out.push("schema = \"\"\"\n")
-    out.push("-- TODO: replace with your SQLite schema (CREATE TABLE / CREATE INDEX statements).\n")
-    out.push("-- Example: CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL);\n")
-    out.push("\"\"\"\n\n")
+    if input.schema is .Some(sql) {
+        out.push("schema = ${toml_sql_block(sql)}\n\n")
+    } else {
+        out.push("schema = \"\"\"\n")
+        out.push("-- TODO: replace with your SQLite schema (CREATE TABLE / CREATE INDEX statements).\n")
+        out.push("-- Example: CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL);\n")
+        out.push("-- Or run init again with --schema PATH to embed a schema file.\n")
+        out.push("\"\"\"\n\n")
+    }
 
-    out.push("data = \"\"\"\n")
-    out.push("-- TODO: replace with seed INSERT statements, or leave comment-only for no seed data.\n")
-    out.push("\"\"\"\n\n")
+    if input.data is .Some(sql) {
+        out.push("data = ${toml_sql_block(sql)}\n\n")
+    } else {
+        out.push("data = \"\"\"\n")
+        out.push("-- TODO: replace with seed INSERT statements for the rows both instances compete for,\n")
+        out.push("-- or leave comment-only for no seed data.\n")
+        out.push("\"\"\"\n\n")
+    }
 
-    if single || merged {
-        push_template(mut out, tnames[0], groups[0].sqls)
-        if single {
-            push_instance(mut out, "T1", tnames[0])
-            push_instance(mut out, "T2", tnames[0])
-        } else {
-            push_instance(mut out, groups[0].display, tnames[0])
-            push_instance(mut out, groups[1].display, tnames[0])
-        }
+    push_connection(mut out, input)
+
+    out.push("# Steps are the statements the app runs, in order, one per step. Include BEGIN or\n")
+    out.push("# BEGIN IMMEDIATE and COMMIT only where the app or its driver sends them: without BEGIN,\n")
+    out.push("# every statement commits on its own.\n")
+    out.push("#   save = \"x\"                                  keep the first cell of a SELECT\n")
+    out.push("#   when = { var = \"x\", op = \"gt\", value = 0 }  run the step only if this holds\n")
+    out.push("#   params = [{ var = \"x\" }, { param = 0 }, 5]  one per ?: a saved value, an instance param, a literal\n")
+    if input.trace is .None {
+        out.push("# TODO: replace the step below. Example:\n")
+        out.push("#   { id = \"read\", sql = \"SELECT qty FROM items WHERE id = 1\", save = \"qty\" },\n")
+        out.push("#   { id = \"write\", sql = \"UPDATE items SET qty = ? - 1 WHERE id = 1\", params = [{ var = \"qty\" }], when = { var = \"qty\", op = \"gt\", value = 0 } },\n")
+    }
+    for i in 0..tnames.len() {
+        push_template(mut out, tnames[i], groups[i].sqls)
+    }
+
+    out.push("# Exactly two instances. An optional params = [...] line gives an instance its own values\n")
+    out.push("# for { param = 0 }, { param = 1 }, ...\n")
+    if single {
+        push_instance(mut out, "T1", tnames[0], true)
+        push_instance(mut out, "T2", tnames[0], true)
+    } else if merged {
+        push_instance(mut out, groups[0].display, tnames[0], true)
+        push_instance(mut out, groups[1].display, tnames[0], true)
     } else {
         for i in 0..groups.len() {
-            push_template(mut out, tnames[i], groups[i].sqls)
-        }
-        for i in 0..groups.len() {
-            push_instance(mut out, groups[i].display, tnames[i])
+            if i == 2u64 { out.push("# The trace has more than two labels. Swap one of these in to check another pair.\n") }
+            push_instance(mut out, groups[i].display, tnames[i], i < 2u64)
         }
     }
 
@@ -486,7 +576,14 @@ priv fn emit_scenario(groups: Vec<LabelGroup>, name: str) -> str fails { model.E
     out.push("# id = \"balance_preserved\"\n")
     out.push("# description = \"Total balance must equal the seeded total.\"\n")
     out.push("# sql = \"SELECT (SELECT coalesce(sum(balance), 0) FROM <accounts_table>) - <seeded_total>\"\n")
-    out.push("# expected = 0\n\n")
+    out.push("# expected = 0\n")
+    out.push("#\n")
+    out.push("# # Stored total matches its rows check (counter, balance with an entries table):\n")
+    out.push("# [[invariants]]\n")
+    out.push("# id = \"total_matches_rows\"\n")
+    out.push("# description = \"The stored total equals the sum of its rows.\"\n")
+    out.push("# sql = \"SELECT p.id FROM <parents> p LEFT JOIN <rows> r ON r.<parent_id> = p.id GROUP BY p.id HAVING p.<total> <> coalesce(sum(r.<amount>), 0)\"\n")
+    out.push("# kind = \"empty\"\n\n")
 
     out.push("[limits]\n")
     out.push("max_schedules = 1000\n")

@@ -49,9 +49,11 @@ test "init and replay arg parsers and default trace names" {
     let o: InitOpts = try {
         parse_init_opts(["trace.txt", "-o", "out/scenario.toml", "--name", "custom"])?
     } catch {
-        CmdError { .. } => InitOpts { trace_path: "", output: Option.None, name: Option.None },
+        CmdError { .. } => InitOpts { trace_path: Option.None, schema_path: Option.None, data_path: Option.None, output: Option.None, name: Option.None },
     }
-    assert o.trace_path == "trace.txt"
+    assert o.trace_path == Option.Some("trace.txt")
+    assert o.schema_path is .None
+    assert o.data_path is .None
     assert o.output == Option.Some("out/scenario.toml")
     assert o.name == Option.Some("custom")
 
@@ -70,4 +72,60 @@ test "init and replay arg parsers and default trace names" {
     assert bad
     let badinit: bool = try { let _ = parse_init_opts(["trace.txt", "--json"])?; false } catch { CmdError { kind, .. } => kind == "usage" }
     assert badinit
+}
+
+priv fn init_opts_error(args: Vec<str>) -> str {
+    try {
+        let _ = parse_init_opts(args)?
+        "<no error>"
+    } catch {
+        CmdError { kind, msg } => "$kind: $msg",
+    }
+}
+
+test "init takes schema and data files, and needs a trace only without a schema" {
+    let o: InitOpts = try {
+        parse_init_opts(["--schema", "db/schema.sql", "--data", "seed.sql"])?
+    } catch {
+        CmdError { .. } => InitOpts { trace_path: Option.None, schema_path: Option.None, data_path: Option.None, output: Option.None, name: Option.None },
+    }
+    assert o.trace_path is .None
+    assert o.schema_path == Option.Some("db/schema.sql")
+    assert o.data_path == Option.Some("seed.sql")
+
+    assert init_opts_error(["trace.txt", "--schema", "s.sql"]) == "<no error>"
+    assert init_opts_error([]).contains("usage: init: missing <trace.txt|trace.json>")
+    assert init_opts_error(["--data", "seed.sql"]).contains("--schema PATH")
+    assert init_opts_error(["--schema"]) == "usage: --schema requires a PATH value"
+    assert init_opts_error(["--data", ""]) == "usage: --data requires a non-empty PATH value"
+    assert init_opts_error(["a.txt", "b.txt", "--schema", "s.sql"]).contains("unexpected argument 'b.txt'")
+}
+
+test "check warns while init placeholders are left" {
+    let generated: str = initcmd.render(initcmd.Input { trace: .Some("T1: UPDATE t SET a = ? WHERE id = ?"), schema: .None, data: .None, name: "x" })?
+    let msg: str = placeholder_warning(scenario.parse(generated)?) ?? "<none>"
+    assert msg.contains("the invariant \"placeholder\" and 2 \"TODO\" step param(s)")
+
+    let edited: str = generated.replace("SELECT 0\"", "SELECT 0 FROM t\"").clone()
+    let msg2: str = placeholder_warning(scenario.parse(edited)?) ?? "<none>"
+    assert !msg2.contains("invariant")
+    assert msg2.contains("2 \"TODO\"")
+
+    let done: str = edited.replace("\"TODO\"", "1").clone()
+    assert placeholder_warning(scenario.parse(done)?) is .None
+}
+
+test "init reports a schema the engine cannot load" {
+    let ok: initcmd.Input = initcmd.Input { trace: .None, schema: .Some("CREATE TABLE t(id INTEGER PRIMARY KEY);"), data: .Some("INSERT INTO t VALUES (1);"), name: "x" }
+    assert load_problem(initcmd.render(ok)?) is .None
+
+    let bad: initcmd.Input = initcmd.Input {
+        trace: .None,
+        schema: .Some("CREATE TABLE a(id INTEGER PRIMARY KEY);\nCREATE TABLE b(id INTEGER PRIMARY KEY, at TEXT DEFAULT (datetime('now')));\nCREATE TABLE c(id INTEGER PRIMARY KEY);"),
+        data: .None,
+        name: "x",
+    }
+    let msg: str = load_problem(initcmd.render(bad)?) ?? "<none>"
+    assert msg.contains("DEFAULT (expression)")
+    assert msg.contains("[SQL: CREATE TABLE b(")
 }

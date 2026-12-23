@@ -659,6 +659,58 @@ priv fn exec_template_stage(mut db: bsqlite.Database, sql: str, stage: str) -> (
     let _ = outcome
 }
 
+/// Run the scenario's `schema` or `data` script. The error names the statement that failed,
+/// not the whole script, so that a pasted application schema can be fixed.
+priv fn exec_template_script(mut db: bsqlite.Database, s: model.Scenario, sql: str, stage: str) -> () needs { std.sys.Fs } fails { model.Error } {
+    let outcome = try {
+        db.exec(sql)?
+    } catch {
+        e => {
+            let hint: str = if stage == "schema" && e is .Unsupported {
+                "; the pinned bsqlite does not support this DDL. The usual cause is DEFAULT (expression), which must become a constant default; other causes are expression indexes, upserts in triggers, and sqlite_sequence (see docs/BSQLITE-NOTES.md section 11)"
+            } else {
+                ""
+            }
+            fail model.err("engine: template $stage failed: ${bsqlite.error_text(e)}$hint [SQL: ${sql_excerpt(failing_statement(s, sql, stage), 160u64)}]")
+        }
+    }
+    let _ = outcome
+}
+
+/// Find the statement that makes `script` fail by running it again, one statement at a time,
+/// on a scratch database. Falls back to the whole script.
+priv fn failing_statement(s: model.Scenario, script: str, stage: str) -> str needs { std.sys.Fs } {
+    let path: str = "/bw-diagnose.db"
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        match (try std.sys.Fs.remove("$path$suffix")) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    match (try bsqlite.Database.open_writer(path, "/")) {
+        .Ok(db) => {
+            let found: str = script.clone()
+            let before: str = foreign_keys_pragma(s)
+            if stage == "data" { before = "$before; ${s.schema_sql}" }
+            match (try db.exec(before)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            for stmt in scenario.split_script(script) {
+                let ok: bool = match (try db.exec(stmt)) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if !ok {
+                    found = stmt.clone()
+                    break
+                }
+            }
+            bsqlite.Database.close(move db)
+            found
+        }
+        .Err(_) => script.clone(),
+    }
+}
+
 priv fn foreign_keys_pragma(s: model.Scenario) -> str {
     if s.connection.foreign_keys { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" }
 }
@@ -671,10 +723,10 @@ priv fn build_template_db(s: model.Scenario) -> () needs { std.sys.Fs } fails { 
     exec_template_stage(mut db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;", "setup")?
     exec_template_stage(mut db, foreign_keys_pragma(s), "setup")?
     if s.schema_sql.len() != 0 {
-        exec_template_stage(mut db, s.schema_sql, "schema")?
+        exec_template_script(mut db, s, s.schema_sql, "schema")?
     }
     if s.data_sql.len() != 0 {
-        exec_template_stage(mut db, s.data_sql, "data")?
+        exec_template_script(mut db, s, s.data_sql, "data")?
     }
     exec_template_stage(mut db, "PRAGMA wal_checkpoint(TRUNCATE)", "checkpoint")?
 }

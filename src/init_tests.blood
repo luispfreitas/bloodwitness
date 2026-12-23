@@ -1,5 +1,9 @@
 namespace initcmd
 
+priv fn render_scenario(trace: str, name: str) -> str fails { model.Error } {
+    render(Input { trace: .Some(trace.clone()), schema: .None, data: .None, name: name.clone() })?
+}
+
 priv fn render_error(trace: str) -> str {
     try {
         let _ = render_scenario(trace, "sample")?
@@ -300,6 +304,92 @@ test "traces that exceed scenario template or depth limits are rejected clearly"
     assert render_error(too_deep).contains("max_depth")
 }
 
+priv fn from_sql(schema: str, data: Option<str>) -> str fails { model.Error } {
+    render(Input { trace: .None, schema: .Some(schema.clone()), data: data.clone(), name: "from_sql" })?
+}
+
+priv fn input_error(trace: str, schema: str, data: str) -> str {
+    try {
+        let _ = render(Input { trace: .Some(trace.clone()), schema: .Some(schema.clone()), data: .Some(data.clone()), name: "x" })?
+        "<no error>"
+    } catch {
+        model.Error.Message { msg } => msg.clone(),
+    }
+}
+
+test "schema and data files are embedded as they are, with or without a trace" {
+    let schema: str = "CREATE TABLE items (\n    id  INTEGER PRIMARY KEY, -- key \"id\" \\ backslash\n    qty INTEGER NOT NULL DEFAULT 0\n);\nCREATE INDEX by_qty ON items(qty);"
+    let data: str = "INSERT INTO items(id, qty) VALUES (1, 1);"
+    let text: str = from_sql("\n$schema\n\n", .Some(data.clone()))?
+    // Readable: the file appears in the output line by line, without escapes.
+    assert text.contains("schema = '''\n$schema\n'''\n")
+    let s: model.Scenario = scenario.parse(text)?
+    assert s.schema_sql.trim() == schema
+    assert s.data_sql.trim() == data
+    assert s.name == "from_sql"
+    assert s.templates.len() == 1
+    assert s.templates[0].name == "tx"
+    assert s.instances[0].name == "T1"
+    assert s.instances[1].name == "T2"
+    assert !s.connection.foreign_keys
+    assert text.contains("TODO: replace the step below")
+    // Deterministic.
+    assert text == from_sql("\n$schema\n\n", .Some(data.clone()))?
+
+    let traced: str = render(Input { trace: .Some("T1: SELECT qty FROM items"), schema: .Some(schema.clone()), data: .None, name: "t" })?
+    let s2: model.Scenario = scenario.parse(traced)?
+    assert s2.schema_sql.trim() == schema
+    assert s2.data_sql.contains("-- TODO")
+    assert s2.templates[0].steps[0].sql == "SELECT qty FROM items"
+}
+
+test "schema text that a TOML literal cannot hold is escaped" {
+    // '''' is the SQL literal for one quote character; it contains the TOML delimiter.
+    let quotes: str = "CREATE TABLE t (id INTEGER PRIMARY KEY, q TEXT DEFAULT '''');"
+    assert scenario.parse(from_sql(quotes, .None)?)?.schema_sql == quotes
+    let control: str = "CREATE TABLE t (id INTEGER PRIMARY KEY); -- bell \u{7}"
+    assert scenario.parse(from_sql(control, .None)?)?.schema_sql == control
+    let crlf: str = "CREATE TABLE a (id INTEGER);\r\nCREATE TABLE b (id INTEGER);\r\n"
+    assert scenario.parse(from_sql(crlf, .None)?)?.schema_sql.trim() == "CREATE TABLE a (id INTEGER);\nCREATE TABLE b (id INTEGER);"
+}
+
+test "PRAGMA foreign_keys in a SQL file sets the connection setting" {
+    let table: str = "CREATE TABLE t (id INTEGER PRIMARY KEY);"
+    assert scenario.parse(from_sql("PRAGMA foreign_keys = ON;\n$table", .None)?)?.connection.foreign_keys
+    assert !scenario.parse(from_sql("PRAGMA foreign_keys=OFF;\n$table", .None)?)?.connection.foreign_keys
+    assert scenario.parse(from_sql(table, .Some("pragma main.foreign_keys(1); INSERT INTO t VALUES (1);"))?)?.connection.foreign_keys
+    // Mentioned, but not set.
+    assert !scenario.parse(from_sql("-- PRAGMA foreign_keys = ON\n$table", .None)?)?.connection.foreign_keys
+}
+
+test "placeholders in a trace become visible TODO params" {
+    let text: str = render_scenario("T1: SELECT used FROM c WHERE code = ?\nT1: UPDATE c SET used = ?, by = ? WHERE code = '?'", "p")?
+    let s: model.Scenario = scenario.parse(text)?
+    assert text.contains("sql = \"SELECT used FROM c WHERE code = ?\", params = [\"TODO\"] }")
+    assert text.contains("params = [\"TODO\", \"TODO\"] }")
+    assert s.templates[0].steps.len() == 2
+}
+
+test "output always has two instances and parses" {
+    let text: str = render_scenario("T1: SELECT 1\nT2: SELECT 2\nT3: SELECT 3", "three")?
+    let s: model.Scenario = scenario.parse(text)?
+    assert s.templates.len() == 3
+    assert s.instances.len() == 2
+    assert s.instances[1].template == "t2"
+    assert text.contains("# [[instances]]\n# name = \"T3\"\n# template = \"t3\"")
+
+    assert render_error("T1: SELECT :id").contains("named placeholders are not supported")
+    assert render_error("T1: SELECT ?1").contains("numbered placeholders")
+    assert render_error("T1: SELECT 1; SELECT 2").contains("exactly one statement")
+}
+
+test "empty input files are rejected" {
+    let table: str = "CREATE TABLE t (id INTEGER);"
+    assert input_error("SELECT 1", " \n", table) == "the schema file is empty"
+    assert input_error("SELECT 1", table, "") == "the data file is empty"
+    assert input_error("", table, table).contains("empty trace")
+}
+
 test "invariant template snippets are valid TOML fixtures" {
     provide { std.sys.SystemFs } {
         let files: Vec<str> = [
@@ -307,6 +397,8 @@ test "invariant template snippets are valid TOML fixtures" {
             "templates/invariants/non_negative.toml",
             "templates/invariants/unique_claim.toml",
             "templates/invariants/row_count_preserved.toml",
+            "templates/invariants/total_matches_rows.toml",
+            "templates/invariants/limit_respected.toml",
         ]
         for path in files {
             let text: str = std.sys.Fs.read_text(path)?
@@ -317,7 +409,7 @@ test "invariant template snippets are valid TOML fixtures" {
             assert str_of(inv, "id").len() > 0
             assert str_of(inv, "description").len() > 0
             assert str_of(inv, "sql").len() > 0
-            assert int_of(inv, "expected") == 0
+            assert int_of(inv, "expected") == 0 || str_of(inv, "kind") == "empty"
         }
     }
 }

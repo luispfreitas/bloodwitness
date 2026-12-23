@@ -1,0 +1,38 @@
+# Invariant snippet: a stored total equals the rows it summarizes (counter, or balance
+# with an entries table). This is what a lost update breaks.
+#
+# Copy the active [[invariants]] table below into your scenario and replace the
+# placeholders. Comments above and below are ignored by TOML parsers.
+#
+# Placeholders:
+#   <parents>    table with the stored total, keyed by id (for example: accounts)
+#   <total>      its total column (for example: balance)
+#   <rows>       table with one row per change (for example: entries)
+#   <parent_id>  column of <rows> that refers to <parents>.id (for example: account_id)
+#   <amount>     column to add up (for example: amount)
+#
+# Concrete balance example:
+#
+# [[invariants]]
+# id = "balance_matches_entries"
+# description = "An account's balance equals the sum of its entries."
+# sql = "SELECT a.id FROM accounts a LEFT JOIN entries e ON e.account_id = a.id GROUP BY a.id HAVING a.balance <> coalesce(sum(e.amount), 0)"
+# kind = "empty"
+#
+# Concrete counter example (the total counts rows instead of adding a column):
+#
+# [[invariants]]
+# id = "likes_match_rows"
+# description = "A post's like counter equals its number of likes."
+# sql = "SELECT p.id FROM posts p LEFT JOIN likes l ON l.post_id = p.id GROUP BY p.id HAVING p.like_count <> count(l.post_id)"
+# kind = "empty"
+#
+# Seed data must satisfy the invariant too: an opening balance needs an opening entry.
+# Keep the join: bsqlite does not support coalesce(sum(...), 0) inside a subquery that
+# refers to the outer row.
+
+[[invariants]]
+id = "total_matches_rows"
+description = "Placeholder: replace <parents>, <total>, <rows>, <parent_id>, and <amount> so the stored total equals its rows."
+sql = "SELECT p.id FROM <parents> p LEFT JOIN <rows> r ON r.<parent_id> = p.id GROUP BY p.id HAVING p.<total> <> coalesce(sum(r.<amount>), 0)"
+kind = "empty"
