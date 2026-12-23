@@ -6,10 +6,10 @@
 
 > **EXECUTION STATUS: VERIFIED ON MERGED TREE (2026-12-23) — PASS.**
 >
-> This report describes v0.1 as of `5dda4dc`. §8 lists what changed since.
+> This report describes v0.1 as of `75785ba`. §8 lists what changed since.
 >
-> The integrated tree was merged into this worktree from `main` (`54521fb`, with the
-> docs-only README refresh `c38a2d0`), the release binary was rebuilt with
+> The integrated tree was merged into this worktree from `main` (`31c8b4d`, with the
+> docs-only README refresh `1e4555d`), the release binary was rebuilt with
 > `blood build --release`, and the harness was re-run. **Final harness result:
 > 27 passed, 0 failed, 0 skipped** with `BLOODWITNESS_RUN_SLOW=1`; the default run
 > (without the optional slow timeout check) is **26 passed, 0 failed, 1 skipped**.
@@ -511,7 +511,7 @@ was updated after verifying the merged tree on 2026-12-23.
     `init` output → `check --json` clean; placeholder/comments/limits/s0/names all verified;
     error matrix passed.
 16. **Unverified check JSON/text hardening (updated AGENTS rule) — RESOLVED/FIXED on
-    `main`, retested.** `54521fb` keeps `finding`, `repro`, `replay_token` all `null` for
+    `main`, retested.** `31c8b4d` keeps `finding`, `repro`, `replay_token` all `null` for
     unverified check JSON (exit 2, probe still written, final repro never written); text
     mode explains rejected candidate only under `CANDIDATE VIOLATION (UNVERIFIED - not
     reported as a finding)`. Harness asserts all three null fields, text explicit
@@ -536,14 +536,14 @@ was updated after verifying the merged tree on 2026-12-23.
 
 ## 6. Execution log and evidence (merged tree, 2026-12-23)
 
-Merged tree: `main` at `54521fb` (with docs-only README refresh `c38a2d0`) merged into
+Merged tree: `main` at `31c8b4d` (with docs-only README refresh `1e4555d`) merged into
 `agent/verifier` via merge commits `c807130` and `531ced2`. Binary rebuilt from the merged
 source with Blood 0.0.19. All commands run in `/tmp/opencode/sqlwitness-dev/wt/verifier`
 with `HOME=/tmp/opencode/blood-spike/home` and Blood on `PATH`.
 
 | Field | Verified value |
 |---|---|
-| Date / merged commit / binary | 2026-12-23; `main` `54521fb` + `c38a2d0`; merge `531ced2`; binary `/tmp/opencode/sqlwitness-dev/wt/verifier/bloodwitness` |
+| Date / merged commit / binary | 2026-12-23; `main` `31c8b4d` + `1e4555d`; merge `531ced2`; binary `/tmp/opencode/sqlwitness-dev/wt/verifier/bloodwitness` |
 | Binary sha256 | `23e39427acc63787d40f7515cd32e5e11e7e2afb35f7e9ce1c1ddff25951264b` |
 | `blood --version` / Python + sqlite3 | `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)`; Python 3.14.10; `sqlite3` 3.54.1 |
 | `blood check` | exit 0 (`ok: check`) |
@@ -562,7 +562,7 @@ with `HOME=/tmp/opencode/blood-spike/home` and Blood on `PATH`.
 | Realism examples observed | `examples/stale_snapshot.toml` clean exit 0 with `stale_snapshots >= 1`, no finding; `oversell.toml`, `ledger.toml`, `job_queue.toml` each verified finding exit 1, stock repro exit 1 marker `sqlite=3.54.1`, token replay exit 1; `*_fixed.toml` covered by host suite |
 | README honesty/caveat audit | PASS; harness heuristic + manual review of README (Limitations lines 358–370, Not in v0.1 lines 372–386), SKILL.md, CLI help; caveat groups all present; only non-goal/negated mentions of Jepsen/exhaustive/SQLite-faithful (e.g. `No "Jepsen" branding and no unqualified "exhaustive" or "SQLite-faithful" claims.`) |
 | Conditional skips | none in full run; default run skips only optional `slow_stock_timeout` (run with env -> PASS). Optional stale/realism/README checks all present and PASS |
-| Product defects found/remaining | Earlier merged-tree run exposed harness fixture/audit issues only; product fixes `54521fb` (unverified JSON nulls) and engine SQL-excerpt diagnostics were retested and PASS. **No remaining product bugs found by the harness.** Residual non-blocking contract/test-gap notes: TOML null syntax unspecified, standalone `ROLLBACK`/`END` not black-box tested, explicit rejection of `?NNN`/named params not asserted, extra unknown keys inside `when` not asserted |
+| Product defects found/remaining | Earlier merged-tree run exposed harness fixture/audit issues only; product fixes `31c8b4d` (unverified JSON nulls) and engine SQL-excerpt diagnostics were retested and PASS. **No remaining product bugs found by the harness.** Residual non-blocking contract/test-gap notes: TOML null syntax unspecified, standalone `ROLLBACK`/`END` not black-box tested, explicit rejection of `?NNN`/named params not asserted, extra unknown keys inside `when` not asserted |
 | Harness changes in this verification commit | Accept `run()` returning 1/2/0 + `sys.exit(run())`; split false-guard fixture across two templates (depth 10, 252 schedules); reduce SQL-forms fixture to 6 steps/template (12 total, 924 schedules); correct special-char fixture to real concurrency violation (guard eq 1, invariant expected 2, got=3); explicit non-goals awareness in honesty audit; assert unverified JSON `replay_token=null`, serial_bug `repro`/`replay_token=null`, and unverified text not-a-finding framing |
 
 ### 6.1 Final `main` re-run (after merging the verifier and docs cleanup)

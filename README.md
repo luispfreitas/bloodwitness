@@ -457,6 +457,7 @@ python3 tests/host/run_host_tests.py
 ```text
 bloodwitness/
 ├── README.md                  # this file
+├── LICENSE                    # MIT
 ├── AGENTS.md                  # practical guide for coding agents and contributors
 ├── package.blood              # Blood package manifest; pins toolchain 0.0.19 and deps
 ├── package.lock               # pinned dependency lock
@@ -481,3 +482,7 @@ bloodwitness/
 ├── skills/bloodwitness/SKILL.md # copy-paste agent skill
 └── .github/workflows/ci.yml   # example CI workflow (no publishing)
 ```
+
+## License
+
+[MIT](LICENSE)
