@@ -114,7 +114,7 @@ priv struct JsonExploration {
     serial_failures: Vec<JsonSerialFailure>,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct JsonAction {
     conn: u64,
     step: u64,
@@ -139,7 +139,7 @@ priv struct JsonViolation {
     expected: str,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct JsonShrink {
     initial_actions: u64,
     final_actions: u64,
@@ -164,7 +164,7 @@ priv struct JsonRepro {
     marker: str,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct JsonTiming {
     elapsed_ms: f64,
     schedules_per_sec: f64,

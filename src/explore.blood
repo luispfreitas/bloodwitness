@@ -187,24 +187,16 @@ pub fn run_check(s: model.Scenario, max_schedules_override: Option<u64>) -> mode
     record_serial("serial:$name1->$name0", move outcome_order10, mut serial_failures)
 
     if serial_failures.len() > 0u64 {
-        return model.CheckReport {
-            scenario_name: s.name.clone(),
-            schedules_explored: 0u64,
-            schedules_total,
-            max_schedules,
-            depth: total,
-            max_depth: s.limits.max_depth,
-            bounded: false,
-            lock_waits: 0u64,
-            stale_snapshots: 0u64,
-            tx_failures: 0u64,
-            failing_schedules: 0u64,
-            serial_orders_tested: 2u64,
-            single_instance_tested: 2u64,
-            serial_failures,
-            finding: Option.None,
-            elapsed_ns: elapsed_since(start_ns),
-        }
+        let report: model.CheckReport = model.empty_check_report(s.name)
+        report.schedules_total = schedules_total
+        report.max_schedules = max_schedules
+        report.depth = total
+        report.max_depth = s.limits.max_depth
+        report.serial_orders_tested = 2u64
+        report.single_instance_tested = 2u64
+        report.serial_failures = serial_failures
+        report.elapsed_ns = elapsed_since(start_ns)
+        return report
     }
 
     // Bounded interleaving enumeration.

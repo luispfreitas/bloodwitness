@@ -72,6 +72,7 @@ pub struct Invariant {
 }
 
 /// Explicit exploration bounds.
+@derive(Copy)
 pub struct Limits {
     pub max_schedules: u64,
     pub max_depth: u64,
