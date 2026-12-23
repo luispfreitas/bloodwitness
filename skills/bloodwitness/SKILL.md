@@ -78,8 +78,8 @@ max_depth = 16
 - Exactly **2** `[[instances]]`; at least 1 invariant; `version = 1`; unknown keys rejected.
 - Each step is one SQLite statement (trailing `;` allowed). `save` is valid only on `SELECT`/`WITH`/`VALUES` steps and saves the first cell of the first row as an integer; non-integer/NULL/no-row is a runtime scenario error.
 - `when` is an integer guard: `op` in `eq`, `ne`, `lt`, `le`, `gt`, `ge` (default `eq`); an undefined variable makes it false. Variables are per-instance.
-- Params: positional `?` only; a step with `k` placeholders binds the instance's first `k` params (int/str/null).
-- Invariants: `sql` is a single `SELECT`/`WITH`/`VALUES` query; scalar `expected` (int/str/null, compares first cell of first row) or `kind = "empty"` (no rows allowed). All invariants are evaluated at quiescence after both connections are out of transactions.
+- Params: positional `?` only; a step with `k` placeholders binds the instance's first `k` params (int/str; TOML has no null literal).
+- Invariants: `sql` is a single `SELECT`/`WITH`/`VALUES` query; scalar `expected` (int/str, compares first cell of first row) or `kind = "empty"` (no rows allowed). All invariants are evaluated at quiescence after both connections are out of transactions.
 - `[limits]`: `max_schedules` default 1000, `max_depth` default 16 (total steps across both instances ≤ `max_depth`).
 - Full rules and validation messages: `docs/DESIGN.md` §1.
 

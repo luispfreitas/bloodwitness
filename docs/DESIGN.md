@@ -32,7 +32,7 @@ Template table:
 ```toml
 [[templates]]
 name = "book"                    # unique, non-empty
-steps = [                        # 1..=12 steps; total steps over both instances <= max_depth
+steps = [                        # 1..=16 steps; total steps over both instances <= max_depth
   { id = "check", sql = "SELECT count(*) FROM bookings WHERE room = 1 AND day = 5", save = "existing" },
   { id = "insert", sql = "INSERT INTO bookings(room, day, who) VALUES (1, 5, ?)",
     when = { var = "existing", op = "eq", value = 0 } },
@@ -57,7 +57,7 @@ Instance table:
 [[instances]]
 name = "T1"          # unique, non-empty (usually T1, T2)
 template = "book"    # must name a template
-params = ["alice"]   # optional, default []; values may be int, str, or null
+params = ["alice"]   # optional, default []; values are int or str (TOML has no null literal)
 ```
 
 Parameter binding: a step's SQL may use positional `?` placeholders (count `?` outside
@@ -73,7 +73,7 @@ Invariant table:
 id = "no_double_booking"         # unique, non-empty
 description = "..."              # optional, default ""
 sql = "SELECT count(*) FROM ..." # single row-returning statement
-expected = 0                     # scalar form: int, str, or null (also accepts bool? no: int/str only)
+expected = 0                     # scalar form: int or str (TOML has no null literal)
 # kind = "empty"                 # alternative predicate form: query must return zero rows
 ```
 
@@ -81,8 +81,9 @@ If `kind = "empty"` is present, `expected` must be absent and a non-empty result
 violation. If `kind` is absent or `"scalar"`, `expected` is required and the first cell of
 the first row must equal it. Any other `kind` is an error. Applying scalar expectations
 to a query returning more than one row is allowed (only the first cell of the first row is
-compared) but `empty` expresses row predicates. `expected` types: integer (i64), string, or
-null — reject floats/bools with a clear message.
+compared) but `empty` expresses row predicates. `expected` types: integer (i64) or string
+(TOML has no null literal; `model.ParamValue.Null` exists for internal/test use)
+— reject floats/bools with a clear message.
 
 Limits: `max_schedules` > 0 (capped at 100000 for safety), `max_depth` >= 2 and <= 24.
 Both instances' total step count must be <= `max_depth`; otherwise report a scenario error

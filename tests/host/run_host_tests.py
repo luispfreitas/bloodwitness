@@ -36,12 +36,28 @@ def main(argv: list[str]) -> int:
     modules = discover_modules(argv)
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    standalone: list[tuple[str, object]] = []
     for name in modules:
         module = importlib.import_module(name)
-        suite.addTests(loader.loadTestsFromModule(module))
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
-    return 0 if result.wasSuccessful() else 1
+        tests = loader.loadTestsFromModule(module)
+        if tests.countTestCases() > 0:
+            suite.addTests(tests)
+        elif name == "test_verify_bloodwitness" and callable(getattr(module, "main", None)):
+            # The independent verifier is a plain check runner (no TestCase classes);
+            # run its main() after the unittest modules and propagate its exit status.
+            standalone.append((name, module.main))
+    ok = True
+    if suite.countTestCases() > 0:
+        runner = unittest.TextTestRunner(verbosity=2)
+        result = runner.run(suite)
+        ok = result.wasSuccessful()
+    for name, entry in standalone:
+        print(f"\n== standalone verifier: {name} ==", flush=True)
+        rc = entry()
+        if rc != 0:
+            print(f"standalone verifier {name} failed with exit {rc}", file=sys.stderr)
+            ok = False
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
