@@ -1,0 +1,97 @@
+name: ci
+
+# Example CI workflow for bloodwitness.
+# Local-only project: this workflow only runs checks; it never publishes or pushes anything.
+# The Blood setup action is documented in anomalyco/blood docs/releasing.md as
+# `anomalyco/blood/.github/actions/setup-blood@v<version>`, but it was NOT exercised when
+# this example was written. Adjust it if the action or runner image changes.
+# ubuntu-latest ships Clang 16+, which Blood needs for native builds.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.19
+        # Reads `toolchain: "0.0.19"` from package.blood and puts `blood` on PATH.
+        # To make the version explicit: with: version: "0.0.19"
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Show tool versions
+        run: |
+          blood --version
+          python3 --version
+          python3 -c 'import sqlite3; print("stock sqlite", sqlite3.sqlite_version)'
+
+      - name: Blood check
+        run: blood check
+
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood tests
+        run: blood test
+
+      - name: Blood release build
+        run: blood build --release
+
+      - name: Host Python tests (stock sqlite3)
+        # Runs tests/host/run_host_tests.py (all tests/host/test_*.py); needs ./bloodwitness.
+        run: python3 tests/host/run_host_tests.py
+
+      - name: Example checks
+        # ORCHESTRATOR: verify expected exit codes, replay token, and JSON fields against
+        # the integrated binary and update if the canonical output differs.
+        run: |
+          set -euo pipefail
+
+          # booking.toml: verified finding (exit 1) and a repro that fails on stock sqlite3.
+          set +e
+          ./bloodwitness check examples/booking.toml
+          booking_rc=$?
+          python3 repro.py
+          repro_rc=$?
+          set -e
+          test "$booking_rc" -eq 1
+          test "$repro_rc" -eq 1
+
+          # booking_fixed.toml: clean (exit 0).
+          ./bloodwitness check examples/booking_fixed.toml
+
+          # JSON output is one valid object with the expected finding.
+          set +e
+          ./bloodwitness check examples/booking.toml --json > /tmp/bloodwitness.json
+          json_rc=$?
+          set -e
+          test "$json_rc" -eq 1
+          python3 - <<'PY'
+          import json
+          with open("/tmp/bloodwitness.json", "r", encoding="utf-8") as f:
+              d = json.load(f)
+          assert d["status"] == "finding", d.get("status")
+          assert d["finding"]["invariant_id"] == "no_double_booking"
+          assert d["replay_token"] == "bw1:4:0.0,1.0,0.1,1.1"
+          PY
+
+          # replay: exact token reproduces on stock SQLite (exit 1).
+          set +e
+          ./bloodwitness replay examples/booking.toml bw1:4:0.0,1.0,0.1,1.1
+          replay_rc=$?
+          set -e
+          test "$replay_rc" -eq 1
