@@ -1,6 +1,690 @@
 namespace bloodwitness
 
-pub fn main() -> u8 needs { std.sys.Host } {
-    std.sys.Stdio.eprintln("bloodwitness: scaffold (modules under construction)")
+pub const VERSION: str = "bloodwitness 0.1.0"
+
+priv const HELP: str = "bloodwitness 0.1.0 - bounded SQLite WAL concurrency witness\n\nUsage:\n  bloodwitness check <scenario.toml> [--json] [--max-schedules N] [--repro PATH] [--python EXE]\n  bloodwitness replay <scenario.toml> <token> [--json] [--repro PATH] [--python EXE]\n  bloodwitness init <trace.txt|trace.json> [-o PATH] [--name NAME]\n  bloodwitness --help | -h | --version | -V\n\nCommands:\n  check    Run the serial oracle, explore bounded two-connection interleavings,\n           shrink a failing schedule, and verify the emitted Python reproducer\n           on stock sqlite3 before reporting a finding.\n  replay   Evaluate a bw1 replay token against the scenario and verify its\n           reproducer on stock sqlite3.\n  init     Convert a captured SQL trace (text or JSON) into a scenario TOML template.\n\nFlags:\n  --json             Emit a single JSON object on stdout (check and replay only).\n  --max-schedules N  Override scenario max_schedules (positive integer, capped at 100000).\n  --repro PATH       Repro output path (default: repro.py).\n  --python EXE       Python 3 executable for stock verification\n                     (default: $$BLOODWITNESS_PYTHON if set, else python3).\n  -o, --output PATH  Write init output to PATH instead of stdout.\n  --name NAME        Scenario name for init (default: derived from the trace filename).\n  --                 End flag parsing; remaining arguments are positional.\n  -h, --help         Show this help.\n  -V, --version      Print version.\n\nExit codes:\n  0  clean (no finding in explored bounded schedules) or init success\n  1  verified finding (check) or reproduced replay token\n  2  usage error, scenario/IO/runtime error, serial-oracle scenario bug,\n     or a candidate that did not reproduce on stock SQLite\n\nDocs: README.md\n"
+
+priv struct CmdError {
+    kind: str,
+    msg: str,
+}
+
+priv struct CheckOpts {
+    scenario_path: str,
+    json: bool,
+    max_schedules: Option<u64>,
+    repro_path: str,
+    python_exe: str,
+}
+
+priv struct ReplayOpts {
+    scenario_path: str,
+    token: str,
+    json: bool,
+    repro_path: str,
+    python_exe: str,
+}
+
+priv struct InitOpts {
+    trace_path: str,
+    output: Option<str>,
+    name: Option<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text.trim())
+    true
+}
+
+priv fn emit_error(kind: str, message: str, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        let json_text: str = report.render_error_json(kind, message)
+        let line: str = json_text
+        line.push("\n")
+        let _ = write_stdout(line)
+        let _ = write_stderr(report.render_error_text(kind, message))
+        2u8
+    } else {
+        let _ = write_stderr(report.render_error_text(kind, message))
+        2u8
+    }
+}
+
+priv fn emit_check_text_or_json(s: model.Scenario, path: str, r: model.CheckReport, status: str, repro_path: str, stock: report.StockInfo, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        let json_text: str = report.render_check_json(s, path, r, status, repro_path, stock)
+        let line: str = json_text
+        line.push("\n")
+        if write_stdout(line) { 0u8 } else { 2u8 }
+    } else {
+        let text: str = report.render_check_text(s, path, r, status, repro_path, stock)
+        if write_stdout(text) { 0u8 } else { 2u8 }
+    }
+}
+
+priv fn emit_replay_text_or_json(s: model.Scenario, path: str, token: str, plan: Vec<model.Action>, eval: report.EvalSummary, status: str, repro_path: str, stock: report.StockInfo, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        let json_text: str = report.render_replay_json(s, path, token, plan, eval, status, repro_path, stock)
+        let line: str = json_text
+        line.push("\n")
+        if write_stdout(line) { 0u8 } else { 2u8 }
+    } else {
+        let text: str = report.render_replay_text(s, path, token, plan, eval, status, repro_path, stock)
+        if write_stdout(text) { 0u8 } else { 2u8 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host file helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { CmdError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail CmdError { kind: "io", msg: "cannot create directory ${dir}: ${e}" },
+    }
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { CmdError } {
+    let slash: i64 = -1i64
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            slash = i.to_i64()
+        }
+    }
+    if slash > 0i64 {
+        let idx: u64 = slash.to_u64()
+        let dir: str = path[0..idx].clone()
+        ensure_dir(dir)?
+    }
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { CmdError } {
+    ensure_parent(path)?
+    let bytes = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        e => fail CmdError { kind: "io", msg: "cannot write ${path}: ${e}" },
+    }
+}
+
+priv fn read_text_host(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail CmdError { kind: "io", msg: "cannot read ${p}: ${kind}" },
+        std.Malformed { .. } => fail CmdError { kind: "io", msg: "file is not valid UTF-8: ${path}" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing
+// ---------------------------------------------------------------------------
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        args.push(a)
+        i += 1
+    }
+    args
+}
+
+priv fn wants_json(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--" {
+            return false
+        }
+        if args[i] == "--json" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn default_python() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODWITNESS_PYTHON") {
+        .Some(v) => if v.trim().len() > 0u64 { v } else { "python3" },
+        .None => "python3",
+    }
+}
+
+priv fn parse_max_schedules(raw: str, flag: str) -> u64 fails { CmdError } {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 {
+        fail CmdError { kind: "usage", msg: "${flag} requires a positive integer" }
+    }
+    let n: u64 = try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } => fail CmdError { kind: "usage", msg: "invalid value for ${flag}: '${raw}' (expected a positive integer)" },
+        std.Overflow { .. } => fail CmdError { kind: "usage", msg: "invalid value for ${flag}: '${raw}' (expected a positive integer)" },
+    }
+    if n == 0u64 {
+        fail CmdError { kind: "usage", msg: "${flag} must be a positive integer (got 0)" }
+    }
+    n
+}
+
+priv fn parse_check_opts(args: Vec<str>, default_python: str) -> CheckOpts fails { CmdError } {
+    let json: bool = false
+    let max_schedules: Option<u64> = Option.None
+    let repro_path: str = "repro.py"
+    let python_exe: str = default_python.clone()
+    let positional: Vec<str> = Vec.new()
+    let end_flags: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if !end_flags && a == "--" {
+            end_flags = true
+            i += 1
+        } else if !end_flags && a == "--json" {
+            json = true
+            i += 1
+        } else if !end_flags && a == "--max-schedules" {
+            if i + 1u64 >= args.len() {
+                fail CmdError { kind: "usage", msg: "--max-schedules requires a positive integer value" }
+            }
+            let raw: str = args[i + 1u64].clone()
+            max_schedules = Option.Some(parse_max_schedules(raw, "--max-schedules")?)
+            i += 2
+        } else if !end_flags && a == "--repro" {
+            if i + 1u64 >= args.len() {
+                fail CmdError { kind: "usage", msg: "--repro requires a PATH value" }
+            }
+            let v: str = args[i + 1u64].clone()
+            if v.len() == 0u64 {
+                fail CmdError { kind: "usage", msg: "--repro requires a non-empty PATH value" }
+            }
+            repro_path = v
+            i += 2
+        } else if !end_flags && a == "--python" {
+            if i + 1u64 >= args.len() {
+                fail CmdError { kind: "usage", msg: "--python requires an EXE value" }
+            }
+            let v: str = args[i + 1u64].clone()
+            if v.len() == 0u64 {
+                fail CmdError { kind: "usage", msg: "--python requires a non-empty EXE value" }
+            }
+            python_exe = v
+            i += 2
+        } else if !end_flags && a.starts_with("-") && a != "-" {
+            fail CmdError { kind: "usage", msg: "unknown flag for check: ${a}" }
+        } else {
+            positional.push(a)
+            i += 1
+        }
+    }
+    if positional.len() == 0u64 {
+        fail CmdError { kind: "usage", msg: "check: missing <scenario.toml> argument" }
+    }
+    if positional.len() > 1u64 {
+        fail CmdError { kind: "usage", msg: "check: unexpected argument '${positional[1]}'" }
+    }
+    CheckOpts {
+        scenario_path: positional[0].clone(),
+        json,
+        max_schedules,
+        repro_path,
+        python_exe,
+    }
+}
+
+priv fn parse_replay_opts(args: Vec<str>, default_python: str) -> ReplayOpts fails { CmdError } {
+    let json: bool = false
+    let repro_path: str = "repro.py"
+    let python_exe: str = default_python.clone()
+    let positional: Vec<str> = Vec.new()
+    let end_flags: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if !end_flags && a == "--" {
+            end_flags = true
+            i += 1
+        } else if !end_flags && a == "--json" {
+            json = true
+            i += 1
+        } else if !end_flags && a == "--repro" {
+            if i + 1u64 >= args.len() {
+                fail CmdError { kind: "usage", msg: "--repro requires a PATH value" }
+            }
+            let v: str = args[i + 1u64].clone()
+            if v.len() == 0u64 {
+                fail CmdError { kind: "usage", msg: "--repro requires a non-empty PATH value" }
+            }
+            repro_path = v
+            i += 2
+        } else if !end_flags && a == "--python" {
+            if i + 1u64 >= args.len() {
+                fail CmdError { kind: "usage", msg: "--python requires an EXE value" }
+            }
+            let v: str = args[i + 1u64].clone()
+            if v.len() == 0u64 {
+                fail CmdError { kind: "usage", msg: "--python requires a non-empty EXE value" }
+            }
+            python_exe = v
+            i += 2
+        } else if !end_flags && a.starts_with("-") && a != "-" {
+            fail CmdError { kind: "usage", msg: "unknown flag for replay: ${a}" }
+        } else {
+            positional.push(a)
+            i += 1
+        }
+    }
+    if positional.len() == 0u64 {
+        fail CmdError { kind: "usage", msg: "replay: missing <scenario.toml> argument" }
+    }
+    if positional.len() == 1u64 {
+        fail CmdError { kind: "usage", msg: "replay: missing <token> argument" }
+    }
+    if positional.len() > 2u64 {
+        fail CmdError { kind: "usage", msg: "replay: unexpected argument '${positional[2]}'" }
+    }
+    ReplayOpts {
+        scenario_path: positional[0].clone(),
+        token: positional[1].clone(),
+        json,
+        repro_path,
+        python_exe,
+    }
+}
+
+priv fn parse_init_opts(args: Vec<str>) -> InitOpts fails { CmdError } {
+    let output: Option<str> = Option.None
+    let name: Option<str> = Option.None
+    let positional: Vec<str> = Vec.new()
+    let end_flags: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if !end_flags && a == "--" {
+            end_flags = true
+            i += 1
+        } else if !end_flags && (a == "-o" || a == "--output") {
+            if i + 1u64 >= args.len() {
+                fail CmdError { kind: "usage", msg: "${a} requires a PATH value" }
+            }
+            let v: str = args[i + 1u64].clone()
+            if v.len() == 0u64 {
+                fail CmdError { kind: "usage", msg: "${a} requires a non-empty PATH value" }
+            }
+            output = Option.Some(v)
+            i += 2
+        } else if !end_flags && a == "--name" {
+            if i + 1u64 >= args.len() {
+                fail CmdError { kind: "usage", msg: "--name requires a NAME value" }
+            }
+            let v: str = args[i + 1u64].clone()
+            if v.trim().len() == 0u64 {
+                fail CmdError { kind: "usage", msg: "--name requires a non-empty NAME value" }
+            }
+            name = Option.Some(v)
+            i += 2
+        } else if !end_flags && a.starts_with("-") && a != "-" {
+            fail CmdError { kind: "usage", msg: "unknown flag for init: ${a}" }
+        } else {
+            positional.push(a)
+            i += 1
+        }
+    }
+    if positional.len() == 0u64 {
+        fail CmdError { kind: "usage", msg: "init: missing <trace.txt|trace.json> argument" }
+    }
+    if positional.len() > 1u64 {
+        fail CmdError { kind: "usage", msg: "init: unexpected argument '${positional[1]}'" }
+    }
+    InitOpts { trace_path: positional[0].clone(), output, name }
+}
+
+// ---------------------------------------------------------------------------
+// check
+// ---------------------------------------------------------------------------
+
+priv fn check_core(opts: CheckOpts) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CmdError } {
+    let s: model.Scenario = try {
+        scenario.load(opts.scenario_path)?
+    } catch {
+        model.Error.Message { msg } => fail CmdError { kind: "scenario", msg: msg.clone() },
+    }
+    let r: model.CheckReport = try {
+        provide { std.sys.MemFs } {
+            explore.run_check(s, opts.max_schedules)?
+        }
+    } catch {
+        model.Error.Message { msg } => fail CmdError { kind: "runtime", msg: msg.clone() },
+    }
+    if r.serial_failures.len() > 0u64 {
+        let stock: report.StockInfo = no_stock()
+        let wrote: u8 = emit_check_text_or_json(s, opts.scenario_path, r, "serial_bug", opts.repro_path, stock, opts.json)
+        if wrote != 0u8 { return wrote }
+        return 2u8
+    }
+    if r.finding is .None {
+        let status: str = if r.bounded { "bounded_clean" } else { "clean" }
+        let stock: report.StockInfo = no_stock()
+        let wrote: u8 = emit_check_text_or_json(s, opts.scenario_path, r, status, opts.repro_path, stock, opts.json)
+        if wrote != 0u8 { return wrote }
+        return 0u8
+    }
+    let f: model.Finding = if r.finding is .Some(x) { x.clone() } else { return 2u8 }
+    let ids: Vec<str> = collect_ids(f.violations, f.invariant_id)
+    let source: str = repro.emit_python(s, f.plan, ids)
+    ensure_dir(".blood")?
+    let probe: str = ".blood/verify.py"
+    let stock_res: repro.StockResult = try {
+        repro.stock_verify(source, probe, f.invariant_id, opts.python_exe)?
+    } catch {
+        model.Error.Message { msg } => fail CmdError { kind: "stock", msg: msg.clone() },
+    }
+    let stock: report.StockInfo = stock_from_result(stock_res)
+    if stock.verified {
+        write_file(opts.repro_path, source)?
+        let wrote: u8 = emit_check_text_or_json(s, opts.scenario_path, r, "finding", opts.repro_path, stock, opts.json)
+        if wrote != 0u8 { return wrote }
+        return 1u8
+    }
+    let wrote: u8 = emit_check_text_or_json(s, opts.scenario_path, r, "unverified", opts.repro_path, stock, opts.json)
+    if wrote != 0u8 { return wrote }
     2u8
+}
+
+// ---------------------------------------------------------------------------
+// replay
+// ---------------------------------------------------------------------------
+
+priv fn template_step_count(s: model.Scenario, conn: u64) -> Option<u64> {
+    if conn >= s.instances.len() {
+        return Option.None
+    }
+    for ti in 0..s.templates.len() {
+        if s.templates[ti].name == s.instances[conn].template {
+            return Option.Some(s.templates[ti].steps.len())
+        }
+    }
+    Option.None
+}
+
+priv fn validate_plan(s: model.Scenario, plan: Vec<model.Action>) fails { CmdError } {
+    if plan.len() == 0u64 {
+        fail CmdError { kind: "replay", msg: "replay token contains no actions; expected a non-empty plan" }
+    }
+    for i in 0..plan.len() {
+        let a: model.Action = plan[i]
+        if a.conn >= 2u64 || a.conn >= s.instances.len() {
+            fail CmdError { kind: "replay", msg: "replay action ${i} has invalid connection ${a.conn} (must be 0 or 1)" }
+        }
+        match template_step_count(s, a.conn) {
+            .Some(count) => {
+                if a.step >= count {
+                    fail CmdError { kind: "replay", msg: "replay action ${i} uses step ${a.step} but connection ${a.conn} template has only ${count} step(s)" }
+                }
+            },
+            .None => fail CmdError { kind: "replay", msg: "replay action ${i} references connection ${a.conn} with no matching template" },
+        }
+    }
+}
+
+priv fn replay_core(opts: ReplayOpts) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CmdError } {
+    let s: model.Scenario = try {
+        scenario.load(opts.scenario_path)?
+    } catch {
+        model.Error.Message { msg } => fail CmdError { kind: "scenario", msg: msg.clone() },
+    }
+    let plan: Vec<model.Action> = try {
+        repro.parse_token(opts.token)?
+    } catch {
+        model.Error.Message { msg } => fail CmdError { kind: "replay", msg: msg.clone() },
+    }
+    validate_plan(s, plan)?
+    let eval_summary: report.EvalSummary = try {
+        provide { std.sys.MemFs } {
+            let template: Vec<u8> = engine.create_template(s)?
+            let outcome: model.EvalOutcome = engine.evaluate_plan(s, template, plan, 0u64)?
+            report.summarize_outcome(move outcome)
+        }
+    } catch {
+        model.Error.Message { msg } => fail CmdError { kind: "runtime", msg: msg.clone() },
+    }
+    if eval_summary.outcome == "completed" && eval_summary.violations.len() > 0u64 {
+        let first_id: str = eval_summary.violations[0].id.clone()
+        let ids: Vec<str> = collect_ids(eval_summary.violations, first_id)
+        let source: str = repro.emit_python(s, plan, ids)
+        ensure_dir(".blood")?
+        let probe: str = ".blood/verify.py"
+        let stock_res: repro.StockResult = try {
+            repro.stock_verify(source, probe, first_id, opts.python_exe)?
+        } catch {
+            model.Error.Message { msg } => fail CmdError { kind: "stock", msg: msg.clone() },
+        }
+        let stock: report.StockInfo = stock_from_result(stock_res)
+        if stock.verified {
+            write_file(opts.repro_path, source)?
+            let wrote: u8 = emit_replay_text_or_json(s, opts.scenario_path, opts.token, plan, eval_summary, "reproduced", opts.repro_path, stock, opts.json)
+            if wrote != 0u8 { return wrote }
+            return 1u8
+        }
+        let wrote: u8 = emit_replay_text_or_json(s, opts.scenario_path, opts.token, plan, eval_summary, "unverified", opts.repro_path, stock, opts.json)
+        if wrote != 0u8 { return wrote }
+        return 2u8
+    }
+    let stock: report.StockInfo = no_stock()
+    let wrote: u8 = emit_replay_text_or_json(s, opts.scenario_path, opts.token, plan, eval_summary, "not_reproduced", opts.repro_path, stock, opts.json)
+    if wrote != 0u8 { return wrote }
+    2u8
+}
+
+// ---------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------
+
+priv fn default_name_from_path(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    if start >= path.len() {
+        return "trace"
+    }
+    let base: str = path[start..path.len()].clone()
+    let dot: i64 = -1i64
+    for i in 0..base.len() {
+        if base.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+    }
+    let stem: str = if dot > 0i64 {
+        let d: u64 = dot.to_u64()
+        base[0..d].clone()
+    } else {
+        base.clone()
+    }
+    let buf = std.bytes.Bytes.new()
+    let last_us: bool = false
+    for i in 0..stem.len() {
+        let b: u8 = stem.byte(i)
+        let c: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        let alnum: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if alnum {
+            buf.push_byte(c)
+            last_us = false
+        } else if !last_us {
+            buf.push_byte(95u8)
+            last_us = true
+        }
+    }
+    let cleaned: str = buf.to_str() ?? ""
+    let first: u64 = 0u64
+    while first < cleaned.len() && cleaned.byte(first) == 95u8 {
+        first += 1u64
+    }
+    let last: u64 = cleaned.len()
+    while last > first && cleaned.byte(last - 1u64) == 95u8 {
+        last -= 1u64
+    }
+    if first >= last {
+        return "trace"
+    }
+    cleaned[first..last].clone()
+}
+
+priv fn init_core(opts: InitOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CmdError } {
+    let trace_text: str = read_text_host(opts.trace_path)?
+    let name: str = if opts.name is .Some(n) {
+        n.clone()
+    } else {
+        default_name_from_path(opts.trace_path)
+    }
+    let rendered: str = try {
+        initcmd.render_scenario(trace_text, name)?
+    } catch {
+        model.Error.Message { msg } => fail CmdError { kind: "init", msg: msg.clone() },
+    }
+    if opts.output is .Some(p) {
+        write_file(p, rendered)?
+        return 0u8
+    }
+    if write_stdout(rendered) { 0u8 } else { 2u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn no_stock() -> report.StockInfo {
+    report.StockInfo {
+        verified: false,
+        exit_code: -1i64,
+        sqlite_version: "",
+        marker: "",
+        detail: "stock verification not run",
+    }
+}
+
+priv fn stock_from_result(res: repro.StockResult) -> report.StockInfo {
+    report.StockInfo {
+        verified: res.verified,
+        exit_code: res.exit_code,
+        sqlite_version: res.sqlite_version.clone(),
+        marker: res.marker.clone(),
+        detail: res.detail.clone(),
+    }
+}
+
+priv fn collect_ids(violations: Vec<model.InvariantViolation>, first: str) -> Vec<str> {
+    let ids: Vec<str> = Vec.new()
+    ids.push(first.clone())
+    for v in violations {
+        let seen: bool = false
+        for j in 0..ids.len() {
+            if ids[j] == v.id {
+                seen = true
+            }
+        }
+        if !seen {
+            ids.push(v.id.clone())
+        }
+    }
+    ids
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch
+// ---------------------------------------------------------------------------
+
+priv fn run_check_cmd(args: Vec<str>, json_hint: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let py_default: str = default_python()
+    let opts: CheckOpts = try {
+        parse_check_opts(args, py_default)?
+    } catch {
+        e => return emit_error(e.kind, e.msg, json_hint),
+    }
+    try {
+        check_core(opts)?
+    } catch {
+        e => emit_error(e.kind, e.msg, json_hint),
+    }
+}
+
+priv fn run_replay_cmd(args: Vec<str>, json_hint: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let py_default: str = default_python()
+    let opts: ReplayOpts = try {
+        parse_replay_opts(args, py_default)?
+    } catch {
+        e => return emit_error(e.kind, e.msg, json_hint),
+    }
+    try {
+        replay_core(opts)?
+    } catch {
+        e => emit_error(e.kind, e.msg, json_hint),
+    }
+}
+
+priv fn run_init_cmd(args: Vec<str>, json_hint: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts: InitOpts = try {
+        parse_init_opts(args)?
+    } catch {
+        e => return emit_error(e.kind, e.msg, json_hint),
+    }
+    try {
+        init_core(opts)?
+    } catch {
+        e => emit_error(e.kind, e.msg, json_hint),
+    }
+}
+
+priv fn run_cli(args: Vec<str>, json_hint: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        return emit_error("usage", "missing command; try bloodwitness --help", json_hint)
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "--help" || cmd == "-h" {
+        if write_stdout(HELP) { return 0u8 }
+        return 2u8
+    }
+    if cmd == "--version" || cmd == "-V" {
+        if write_stdout("${VERSION}\n") { return 0u8 }
+        return 2u8
+    }
+    let rest: Vec<str> = args.slice(1u64, args.len())
+    if cmd == "check" {
+        return run_check_cmd(rest, json_hint)
+    }
+    if cmd == "replay" {
+        return run_replay_cmd(rest, json_hint)
+    }
+    if cmd == "init" {
+        return run_init_cmd(rest, json_hint)
+    }
+    emit_error("usage", "unknown command '${cmd}'; try bloodwitness --help", json_hint)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = collect_args()
+    let json_hint: bool = wants_json(args)
+    run_cli(args, json_hint)
 }

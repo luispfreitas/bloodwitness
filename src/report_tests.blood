@@ -1,0 +1,393 @@
+namespace report;
+
+priv fn is_valid_json(text: str) -> bool {
+    try {
+        let _: str = std.json.format_pretty(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn tricky_description() -> str {
+    "desc \"quoted\" \\ slash\nline\ttab\u{1}café"
+}
+
+priv fn sample_scenario() -> model.Scenario {
+    model.Scenario {
+        version: 1u64,
+        name: "booking",
+        description: tricky_description(),
+        schema_sql: "CREATE TABLE t (x INTEGER)",
+        data_sql: "",
+        templates: [
+            model.Template {
+                name: "book",
+                steps: [
+                    model.Step {
+                        id: "check",
+                        sql: "SELECT count(*) FROM t",
+                        when: Option.None,
+                        save: Option.Some("existing"),
+                    },
+                    model.Step {
+                        id: "insert",
+                        sql: "INSERT INTO t VALUES (?)",
+                        when: Option.None,
+                        save: Option.None,
+                    },
+                ],
+            },
+        ],
+        instances: [
+            model.Instance {
+                name: "T1",
+                template: "book",
+                params: [model.ParamValue.Str { v: "alice" }],
+            },
+            model.Instance {
+                name: "T2",
+                template: "book",
+                params: [model.ParamValue.Str { v: "bob" }],
+            },
+        ],
+        invariants: [
+            model.Invariant {
+                id: "no_double_booking",
+                sql: "SELECT 0",
+                kind: model.InvariantKind.Scalar { expected: model.ParamValue.Int { v: 0i64 } },
+                description: "A room can have at most one booking per day.",
+            },
+        ],
+        limits: model.Limits { max_schedules: 1000u64, max_depth: 16u64 },
+    }
+}
+
+priv fn sample_violation() -> model.InvariantViolation {
+    model.InvariantViolation {
+        id: "no_double_booking",
+        description: "A room can have at most one booking per day.",
+        sql: "SELECT count(*) FROM t",
+        got: "2",
+        expected: "0",
+    }
+}
+
+priv fn sample_trace() -> Vec<model.TraceEvent> {
+    [
+        model.TraceEvent {
+            conn: 0u64,
+            step: 0u64,
+            step_id: "check",
+            sql: "SELECT count(*) FROM t",
+            status: "ok",
+            value: "0",
+        },
+        model.TraceEvent {
+            conn: 0u64,
+            step: 1u64,
+            step_id: "insert",
+            sql: "INSERT INTO t VALUES (?)",
+            status: "ok",
+            value: "changes=1",
+        },
+        model.TraceEvent {
+            conn: 1u64,
+            step: 0u64,
+            step_id: "check",
+            sql: "SELECT count(*) FROM t",
+            status: "ok",
+            value: "0",
+        },
+        model.TraceEvent {
+            conn: 1u64,
+            step: 1u64,
+            step_id: "insert",
+            sql: "INSERT INTO t VALUES (?)",
+            status: "ok",
+            value: "changes=1",
+        },
+    ]
+}
+
+priv fn sample_finding() -> model.Finding {
+    model.Finding {
+        invariant_id: "no_double_booking",
+        description: "A room can have at most one booking per day.",
+        plan: [
+            model.Action { conn: 0u64, step: 0u64 },
+            model.Action { conn: 0u64, step: 1u64 },
+            model.Action { conn: 1u64, step: 0u64 },
+            model.Action { conn: 1u64, step: 1u64 },
+        ],
+        trace: sample_trace(),
+        violations: [sample_violation()],
+        initial_actions: 4u64,
+        final_actions: 4u64,
+        shrink_replays: 3u64,
+        replay_token: "bw1:4:0.0,0.1,1.0,1.1",
+    }
+}
+
+priv fn finding_report() -> model.CheckReport {
+    let r: model.CheckReport = model.empty_check_report("booking")
+    r.schedules_explored = 4u64
+    r.schedules_total = 6u64
+    r.max_schedules = 1000u64
+    r.depth = 4u64
+    r.max_depth = 16u64
+    r.bounded = false
+    r.lock_waits = 0u64
+    r.stale_snapshots = 0u64
+    r.tx_failures = 0u64
+    r.failing_schedules = 4u64
+    r.serial_orders_tested = 2u64
+    r.single_instance_tested = 2u64
+    r.finding = Option.Some(sample_finding())
+    r.elapsed_ns = 2_500_000u64
+    r
+}
+
+priv fn stock_info(verified: bool) -> StockInfo {
+    StockInfo {
+        verified,
+        exit_code: if verified { 1i64 } else { 0i64 },
+        sqlite_version: "3.51.0",
+        marker: if verified {
+            "BLOODWITNESS_REPRO: invariant no_double_booking violated sqlite=3.51.0 got=2 expected=0"
+        } else {
+            ""
+        },
+        detail: if verified {
+            "exit=1"
+        } else {
+            "exit=0: BLOODWITNESS_REPRO: no violation scenario=booking sqlite=3.51.0"
+        },
+    }
+}
+
+test "check report for a verified finding has honest bounded-model text and valid JSON" {
+    let s: model.Scenario = sample_scenario()
+    let r: model.CheckReport = finding_report()
+    let stock: StockInfo = stock_info(true)
+    let text: str = render_check_text(s, "examples/booking.toml", r, "finding", "out/repro.py", stock)
+    assert text.contains("bloodwitness 0.1.0")
+    assert text.contains("engine: bsqlite")
+    assert text.contains("scenario: booking (examples/booking.toml)")
+    assert text.contains("bounded schedule exploration: explored 4 of 6 interleavings (depth 4, max_schedules 1000)")
+    assert text.contains("max_depth 16")
+    assert text.contains("lock-waits folded=0")
+    assert text.contains("serial oracle: 2 single-instance check(s), 2 serial order(s) tested, 0 failure(s)")
+    assert text.contains("shrink: 4 -> 4 action(s), replays=3; minimal plan: 4 step(s)")
+    assert text.contains("FINDING (verified on stock SQLite)")
+    assert text.contains("invariant: no_double_booking")
+    assert text.contains("got=2 expected=0")
+    assert text.contains("[T1] check")
+    assert text.contains("SQL: INSERT INTO t VALUES (?)")
+    assert text.contains("VERIFIED with stock SQLite 3.51.0")
+    assert text.contains("repro: out/repro.py")
+    assert text.contains("replay token: bw1:4:0.0,0.1,1.0,1.1")
+    assert text.contains("replay command: bloodwitness replay examples/booking.toml bw1:4:0.0,0.1,1.0,1.1")
+    assert text.contains("result: FINDING")
+    assert text.contains("timing: 2.500 ms")
+    assert !text.contains("BOUNDED")
+
+    let json: str = render_check_json(s, "examples/booking.toml", r, "finding", "out/repro.py", stock)
+    assert is_valid_json(json)
+    assert json.contains("\"tool\":\"bloodwitness\"")
+    assert json.contains("\"version\":\"0.1.0\"")
+    assert json.contains("\"status\":\"finding\"")
+    assert json.contains("\"journal_mode\":\"wal\"")
+    assert json.contains("\"busy_timeout_ms\":0")
+    assert json.contains("\"lock_wait_policy\":\"folded_to_post_commit_order\"")
+    assert json.contains("\"schedules_explored\":4")
+    assert json.contains("\"schedules_total\":6")
+    assert json.contains("\"max_schedules\":1000")
+    assert json.contains("\"bounded\":false")
+    assert json.contains("\"failing_schedules\":4")
+    assert json.contains("\"serial_failures\":[]")
+    assert json.contains("\"invariant_id\":\"no_double_booking\"")
+    assert json.contains("\"minimal_schedule\":[")
+    assert json.contains("\"instance\":\"T1\"")
+    assert json.contains("\"step_id\":\"check\"")
+    assert json.contains("\"shrink\":{\"initial_actions\":4,\"final_actions\":4,\"replays\":3}")
+    assert json.contains("\"repro\":{\"path\":\"out/repro.py\",\"stock_verified\":true,\"stock_sqlite_version\":\"3.51.0\"")
+    assert json.contains("\"replay_token\":\"bw1:4:0.0,0.1,1.0,1.1\"")
+    assert json.contains("\"elapsed_ms\":2.5")
+    // Escaping: quotes, backslashes, newline, tab, control byte and UTF-8 pass through validly.
+    assert json.contains("desc \\\"quoted\\\" \\\\ slash\\nline\\ttab\\u0001café")
+}
+
+test "clean, bounded clean and serial bug reports are distinct" {
+    let s: model.Scenario = sample_scenario()
+    let stock: StockInfo = stock_info(false)
+    let clean: model.CheckReport = model.empty_check_report("booking")
+    clean.schedules_explored = 6u64
+    clean.schedules_total = 6u64
+    clean.max_schedules = 1000u64
+    clean.depth = 4u64
+    clean.max_depth = 16u64
+    let clean_text: str = render_check_text(s, "examples/booking.toml", clean, "clean", "repro.py", stock)
+    assert clean_text.contains("result: CLEAN - no invariant violation in all 6 interleavings")
+    assert !clean_text.contains("BOUNDED")
+    assert clean_text.contains("COMPLETE within this two-instance model")
+    let clean_json: str = render_check_json(s, "examples/booking.toml", clean, "clean", "repro.py", stock)
+    assert is_valid_json(clean_json)
+    assert clean_json.contains("\"status\":\"clean\"")
+    assert clean_json.contains("\"finding\":null")
+    assert clean_json.contains("\"repro\":null")
+    assert clean_json.contains("\"replay_token\":null")
+
+    let bounded: model.CheckReport = model.empty_check_report("booking")
+    bounded.schedules_explored = 3u64
+    bounded.schedules_total = 6u64
+    bounded.max_schedules = 3u64
+    bounded.depth = 4u64
+    bounded.max_depth = 16u64
+    bounded.bounded = true
+    let bounded_text: str = render_check_text(s, "examples/booking.toml", bounded, "bounded_clean", "repro.py", stock)
+    assert bounded_text.contains("BOUNDED")
+    assert bounded_text.contains("result: CLEAN (BOUNDED)")
+    assert bounded_text.contains("3 of 6 interleavings were not enumerated")
+    assert bounded_text.contains("coverage is incomplete")
+    let bounded_json: str = render_check_json(s, "examples/booking.toml", bounded, "bounded_clean", "repro.py", stock)
+    assert is_valid_json(bounded_json)
+    assert bounded_json.contains("\"status\":\"bounded_clean\"")
+    assert bounded_json.contains("\"bounded\":true")
+
+    let serial: model.CheckReport = model.empty_check_report("booking")
+    serial.single_instance_tested = 2u64
+    serial.serial_orders_tested = 2u64
+    serial.serial_failures = [
+        model.SerialFailure {
+            order: "serial:T1",
+            violations: [sample_violation()],
+        },
+    ]
+    let serial_text: str = render_check_text(s, "examples/booking.toml", serial, "serial_bug", "repro.py", stock)
+    assert serial_text.contains("SERIAL ORACLE FAILURE")
+    assert serial_text.contains("serial failure [serial:T1]")
+    assert serial_text.contains("serial oracle: 2 single-instance check(s), 2 serial order(s) tested, 1 failure(s)")
+    assert serial_text.contains("result: SERIAL ORACLE FAILURE")
+    assert !serial_text.contains("FINDING")
+    let serial_json: str = render_check_json(s, "examples/booking.toml", serial, "serial_bug", "repro.py", stock)
+    assert is_valid_json(serial_json)
+    assert serial_json.contains("\"status\":\"serial_bug\"")
+    assert serial_json.contains("\"order\":\"serial:T1\"")
+    assert serial_json.contains("\"serial_failures\":[{")
+    assert serial_json.contains("\"finding\":null")
+}
+
+test "unverified candidate is clearly not a finding and repro is not written" {
+    let s: model.Scenario = sample_scenario()
+    let r: model.CheckReport = finding_report()
+    let stock: StockInfo = stock_info(false)
+    let text: str = render_check_text(s, "examples/booking.toml", r, "unverified", "repro.py", stock)
+    assert text.contains("CANDIDATE VIOLATION (UNVERIFIED - not reported as a finding)")
+    assert text.contains("stock verification: UNVERIFIED")
+    assert text.contains("repro was NOT written to repro.py")
+    assert text.contains("result: UNVERIFIED")
+    assert text.contains("not reported as a finding")
+    assert !text.contains("FINDING")
+    assert !text.contains("replay command:")
+    let json: str = render_check_json(s, "examples/booking.toml", r, "unverified", "repro.py", stock)
+    assert is_valid_json(json)
+    assert json.contains("\"status\":\"unverified\"")
+    assert json.contains("\"stock_verified\":false")
+    assert json.contains("\"repro\":{\"path\":\"repro.py\",\"stock_verified\":false")
+    assert !json.contains("\"status\":\"finding\"")
+    assert json.contains("\"invariant_id\":\"no_double_booking\"")
+}
+
+priv fn sample_plan() -> Vec<model.Action> {
+    [
+        model.Action { conn: 0u64, step: 0u64 },
+        model.Action { conn: 1u64, step: 0u64 },
+    ]
+}
+
+test "replay reports cover reproduced, not reproduced and unverified" {
+    let s: model.Scenario = sample_scenario()
+    let plan: Vec<model.Action> = sample_plan()
+    let outcome: model.EvalOutcome = model.EvalOutcome.Completed {
+        violations: [sample_violation()],
+        trace: sample_trace(),
+    }
+    let eval: EvalSummary = summarize_outcome(move outcome)
+    assert eval.outcome == "completed"
+    assert eval.violations.len() == 1u64
+    let stock: StockInfo = stock_info(true)
+    let text: str = render_replay_text(s, "examples/booking.toml", "bw1:2:0.0,1.0", plan, eval, "reproduced", "repro.py", stock)
+    assert text.contains("replay token: bw1:2:0.0,1.0")
+    assert text.contains("evaluation: outcome=completed, violations=1")
+    assert text.contains("violated invariant no_double_booking: got=2 expected=0")
+    assert text.contains("VERIFIED with stock SQLite 3.51.0")
+    assert text.contains("repro: repro.py")
+    assert text.contains("result: REPRODUCED")
+    let json: str = render_replay_json(s, "examples/booking.toml", "bw1:2:0.0,1.0", plan, eval, "reproduced", "repro.py", stock)
+    assert is_valid_json(json)
+    assert json.contains("\"status\":\"reproduced\"")
+    assert json.contains("\"token\":\"bw1:2:0.0,1.0\"")
+    assert json.contains("\"plan\":[{\"conn\":0,\"step\":0},{\"conn\":1,\"step\":0}]")
+    assert json.contains("\"output\":\"repro.py\"")
+    assert json.contains("\"reproduced\":true")
+    assert json.contains("\"stock_verified\":true")
+    assert json.contains("\"sqlite_version\":\"3.51.0\"")
+    assert json.contains("\"repro\":{\"path\":\"repro.py\",\"stock_verified\":true")
+
+    let empty_outcome: model.EvalOutcome = model.EvalOutcome.LockWait {
+        conn: 1u64,
+        step: 0u64,
+        trace: [],
+    }
+    let empty_eval: EvalSummary = summarize_outcome(move empty_outcome)
+    assert empty_eval.outcome == "lock_wait"
+    let no_stock: StockInfo = no_stock_info()
+    let nr_text: str = render_replay_text(s, "examples/booking.toml", "bw1:2:0.0,1.0", plan, empty_eval, "not_reproduced", "repro.py", no_stock)
+    assert nr_text.contains("token did not reproduce a violation")
+    assert nr_text.contains("result: NOT REPRODUCED")
+    assert nr_text.contains("outcome=lock_wait")
+    let nr_json: str = render_replay_json(s, "examples/booking.toml", "bw1:2:0.0,1.0", plan, empty_eval, "not_reproduced", "repro.py", no_stock)
+    assert is_valid_json(nr_json)
+    assert nr_json.contains("\"status\":\"not_reproduced\"")
+    assert nr_json.contains("\"reproduced\":false")
+    assert nr_json.contains("\"output\":null")
+    assert nr_json.contains("\"repro\":null")
+    assert nr_json.contains("\"stock_verified\":false")
+
+    let bad_stock: StockInfo = stock_info(false)
+    let un_text: str = render_replay_text(s, "examples/booking.toml", "bw1:2:0.0,1.0", plan, eval, "unverified", "repro.py", bad_stock)
+    assert un_text.contains("UNVERIFIED")
+    assert un_text.contains("not reported as a finding")
+    assert !un_text.contains("REPRODUCED")
+    let un_json: str = render_replay_json(s, "examples/booking.toml", "bw1:2:0.0,1.0", plan, eval, "unverified", "repro.py", bad_stock)
+    assert is_valid_json(un_json)
+    assert un_json.contains("\"status\":\"unverified\"")
+    assert un_json.contains("\"reproduced\":false")
+    assert un_json.contains("\"stock_verified\":false")
+    assert un_json.contains("\"output\":null")
+    assert un_json.contains("\"repro\":{\"path\":\"repro.py\",\"stock_verified\":false")
+}
+
+priv fn no_stock_info() -> StockInfo {
+    StockInfo {
+        verified: false,
+        exit_code: -1i64,
+        sqlite_version: "",
+        marker: "",
+        detail: "stock verification not run",
+    }
+}
+
+test "error reports are valid JSON and readable text" {
+    let message: str = "bad \"x\" \\ path\nline\ttab\u{1}"
+    let json: str = render_error_json("scenario", message)
+    assert is_valid_json(json)
+    assert json.contains("\"tool\":\"bloodwitness\"")
+    assert json.contains("\"version\":\"0.1.0\"")
+    assert json.contains("\"status\":\"error\"")
+    assert json.contains("\"kind\":\"scenario\"")
+    assert json.contains("bad \\\"x\\\" \\\\ path\\nline\\ttab\\u0001")
+    let text: str = render_error_text("io", "cannot read file")
+    assert text == "bloodwitness: io: cannot read file\n"
+}

@@ -1,29 +1,726 @@
 namespace report
 
-pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, status: str, repro_path: str, stock_verified: bool, stock_version: str) -> str {
-    let _ = s
-    let _ = path
-    let _ = r
-    let _ = status
-    let _ = repro_path
-    let _ = stock_verified
-    let _ = stock_version
-    "bloodwitness report not implemented yet\n"
+/// Engine description written into reports.
+priv const ENGINE: str = "bsqlite two-connection statement-level explorer"
+
+/// Stock-verification facts passed to report renderers.
+pub struct StockInfo {
+    pub verified: bool,
+    pub exit_code: i64,
+    pub sqlite_version: str,
+    pub marker: str,
+    pub detail: str,
 }
 
-pub fn render_check_json(s: model.Scenario, path: str, r: model.CheckReport, status: str, repro_path: str, stock_verified: bool, stock_version: str) -> str {
-    let _ = s
-    let _ = path
-    let _ = r
-    let _ = status
-    let _ = repro_path
-    let _ = stock_verified
-    let _ = stock_version
-    "{}"
+/// Outcome of one replay evaluation, detached from live handles.
+pub struct EvalSummary {
+    pub outcome: str,
+    pub detail: str,
+    pub violations: Vec<model.InvariantViolation>,
+    pub trace: Vec<model.TraceEvent>,
 }
+
+/// Turn an engine outcome into a plain reportable summary.
+pub fn summarize_outcome(move o: model.EvalOutcome) -> EvalSummary {
+    match move o {
+        .Completed { violations, trace } => EvalSummary {
+            outcome: "completed",
+            detail: "",
+            violations,
+            trace,
+        },
+        .LockWait { conn, step, trace } => EvalSummary {
+            outcome: "lock_wait",
+            detail: "connection ${conn} step ${step} blocked on a lock",
+            violations: [],
+            trace,
+        },
+        .StaleSnapshot { conn, step, trace } => EvalSummary {
+            outcome: "stale_snapshot",
+            detail: "connection ${conn} step ${step} stale snapshot",
+            violations: [],
+            trace,
+        },
+        .TxFailed { conn, step, reason, trace } => EvalSummary {
+            outcome: "tx_failed",
+            detail: "connection ${conn} step ${step}: ${reason}",
+            violations: [],
+            trace,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON wire types (std.json guarantees quoting, escaping and UTF-8 handling).
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct JsonErrorBody {
+    kind: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct JsonErrorDoc {
+    tool: str,
+    version: str,
+    status: str,
+    error: JsonErrorBody,
+}
+
+@derive(std.Json)
+priv struct JsonScenario {
+    name: str,
+    path: str,
+    description: str,
+}
+
+@derive(std.Json)
+priv struct JsonModel {
+    engine: str,
+    journal_mode: str,
+    instances: u64,
+    busy_timeout_ms: u64,
+    lock_wait_policy: str,
+}
+
+@derive(std.Json)
+priv struct JsonSerialViolation {
+    id: str,
+    got: str,
+    expected: str,
+}
+
+@derive(std.Json)
+priv struct JsonSerialFailure {
+    order: str,
+    violations: Vec<JsonSerialViolation>,
+}
+
+@derive(std.Json)
+priv struct JsonExploration {
+    schedules_explored: u64,
+    schedules_total: u64,
+    max_schedules: u64,
+    depth: u64,
+    max_depth: u64,
+    bounded: bool,
+    lock_waits: u64,
+    stale_snapshots: u64,
+    tx_failures: u64,
+    failing_schedules: u64,
+    single_instance_tested: u64,
+    serial_orders_tested: u64,
+    serial_failures: Vec<JsonSerialFailure>,
+}
+
+@derive(std.Json)
+priv struct JsonAction {
+    conn: u64,
+    step: u64,
+}
+
+@derive(std.Json)
+priv struct JsonScheduleStep {
+    conn: u64,
+    instance: str,
+    step: u64,
+    step_id: str,
+    sql: str,
+    status: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct JsonViolation {
+    id: str,
+    description: str,
+    got: str,
+    expected: str,
+}
+
+@derive(std.Json)
+priv struct JsonShrink {
+    initial_actions: u64,
+    final_actions: u64,
+    replays: u64,
+}
+
+@derive(std.Json)
+priv struct JsonFinding {
+    invariant_id: str,
+    description: str,
+    actions: Vec<JsonAction>,
+    minimal_schedule: Vec<JsonScheduleStep>,
+    violations: Vec<JsonViolation>,
+    shrink: JsonShrink,
+}
+
+@derive(std.Json)
+priv struct JsonRepro {
+    path: str,
+    stock_verified: bool,
+    stock_sqlite_version: str,
+    marker: str,
+}
+
+@derive(std.Json)
+priv struct JsonTiming {
+    elapsed_ms: f64,
+    schedules_per_sec: f64,
+}
+
+@derive(std.Json)
+priv struct JsonCheckReport {
+    tool: str,
+    version: str,
+    scenario: JsonScenario,
+    status: str,
+    model: JsonModel,
+    exploration: JsonExploration,
+    finding: Option<JsonFinding>,
+    repro: Option<JsonRepro>,
+    replay_token: Option<str>,
+    timing: JsonTiming,
+}
+
+@derive(std.Json)
+priv struct JsonStock {
+    verified: bool,
+    exit_code: i64,
+    sqlite_version: str,
+    marker: str,
+    detail: str,
+}
+
+@derive(std.Json)
+priv struct JsonEval {
+    outcome: str,
+    detail: str,
+    violations: Vec<JsonViolation>,
+    trace: Vec<JsonScheduleStep>,
+}
+
+@derive(std.Json)
+priv struct JsonReplayReport {
+    tool: str,
+    version: str,
+    scenario: JsonScenario,
+    status: str,
+    token: str,
+    plan: Vec<JsonAction>,
+    output: Option<str>,
+    reproduced: bool,
+    violations: Vec<JsonViolation>,
+    evaluation: JsonEval,
+    stock: JsonStock,
+    stock_verified: bool,
+    stock_sqlite_version: str,
+    stock_marker: str,
+    repro: Option<JsonRepro>,
+    replay_token: str,
+}
+
+// ---------------------------------------------------------------------------
+// Conversion helpers
+// ---------------------------------------------------------------------------
+
+priv fn json_scenario(s: model.Scenario, path: str) -> JsonScenario {
+    JsonScenario {
+        name: s.name.clone(),
+        path: path.clone(),
+        description: s.description.clone(),
+    }
+}
+
+priv fn json_actions(plan: Vec<model.Action>) -> Vec<JsonAction> {
+    let out: Vec<JsonAction> = Vec.new()
+    for a in plan {
+        out.push(JsonAction { conn: a.conn, step: a.step })
+    }
+    out
+}
+
+priv fn json_violations(violations: Vec<model.InvariantViolation>) -> Vec<JsonViolation> {
+    let out: Vec<JsonViolation> = Vec.new()
+    for v in violations {
+        out.push(JsonViolation {
+            id: v.id.clone(),
+            description: v.description.clone(),
+            got: v.got.clone(),
+            expected: v.expected.clone(),
+        })
+    }
+    out
+}
+
+priv fn json_serial_failures(failures: Vec<model.SerialFailure>) -> Vec<JsonSerialFailure> {
+    let out: Vec<JsonSerialFailure> = Vec.new()
+    for f in failures {
+        let vs: Vec<JsonSerialViolation> = Vec.new()
+        for v in f.violations {
+            vs.push(JsonSerialViolation {
+                id: v.id.clone(),
+                got: v.got.clone(),
+                expected: v.expected.clone(),
+            })
+        }
+        out.push(JsonSerialFailure { order: f.order.clone(), violations: vs })
+    }
+    out
+}
+
+priv fn json_stock(stock: StockInfo) -> JsonStock {
+    JsonStock {
+        verified: stock.verified,
+        exit_code: stock.exit_code,
+        sqlite_version: stock.sqlite_version.clone(),
+        marker: stock.marker.clone(),
+        detail: stock.detail.clone(),
+    }
+}
+
+priv fn instance_name(s: model.Scenario, conn: u64) -> str {
+    if conn < s.instances.len() {
+        return s.instances[conn].name.clone()
+    }
+    "conn${conn}"
+}
+
+priv fn lookup_step(s: model.Scenario, conn: u64, step: u64) -> (str, str) {
+    if conn < s.instances.len() {
+        for ti in 0..s.templates.len() {
+            if s.templates[ti].name == s.instances[conn].template && step < s.templates[ti].steps.len() {
+                let sid: str = s.templates[ti].steps[step].id.clone()
+                let sql: str = s.templates[ti].steps[step].sql.clone()
+                return (sid, sql)
+            }
+        }
+    }
+    return ("step${step}", "")
+}
+
+priv fn json_schedule(s: model.Scenario, plan: Vec<model.Action>, trace: Vec<model.TraceEvent>) -> Vec<JsonScheduleStep> {
+    let out: Vec<JsonScheduleStep> = Vec.new()
+    for i in 0..plan.len() {
+        let a: model.Action = plan[i]
+        let info: (str, str) = lookup_step(s, a.conn, a.step)
+        let step_id: str = info.0.clone()
+        let sql: str = info.1.clone()
+        let status: str = "ok"
+        let value: str = ""
+        let found = false
+        if i < trace.len() && trace[i].conn == a.conn && trace[i].step == a.step {
+            step_id = trace[i].step_id.clone()
+            sql = trace[i].sql.clone()
+            status = trace[i].status.clone()
+            value = trace[i].value.clone()
+            found = true
+        }
+        if !found {
+            for j in 0..trace.len() {
+                if trace[j].conn == a.conn && trace[j].step == a.step {
+                    step_id = trace[j].step_id.clone()
+                    sql = trace[j].sql.clone()
+                    status = trace[j].status.clone()
+                    value = trace[j].value.clone()
+                    break
+                }
+            }
+        }
+        out.push(JsonScheduleStep {
+            conn: a.conn,
+            instance: instance_name(s, a.conn),
+            step: a.step,
+            step_id,
+            sql,
+            status,
+            value,
+        })
+    }
+    out
+}
+
+priv fn json_trace(s: model.Scenario, trace: Vec<model.TraceEvent>) -> Vec<JsonScheduleStep> {
+    let out: Vec<JsonScheduleStep> = Vec.new()
+    for ev in trace {
+        out.push(JsonScheduleStep {
+            conn: ev.conn,
+            instance: instance_name(s, ev.conn),
+            step: ev.step,
+            step_id: ev.step_id.clone(),
+            sql: ev.sql.clone(),
+            status: ev.status.clone(),
+            value: ev.value.clone(),
+        })
+    }
+    out
+}
+
+priv fn json_finding(s: model.Scenario, f: model.Finding) -> JsonFinding {
+    JsonFinding {
+        invariant_id: f.invariant_id.clone(),
+        description: f.description.clone(),
+        actions: json_actions(f.plan),
+        minimal_schedule: json_schedule(s, f.plan, f.trace),
+        violations: json_violations(f.violations),
+        shrink: JsonShrink {
+            initial_actions: f.initial_actions,
+            final_actions: f.final_actions,
+            replays: f.shrink_replays,
+        },
+    }
+}
+
+priv fn finding_replay_token(r: model.CheckReport) -> Option<str> {
+    if r.finding is .Some(f) {
+        return Option.Some(f.replay_token.clone())
+    }
+    Option.None
+}
+
+priv fn check_repro_view(r: model.CheckReport, status: str, repro_path: str, stock: StockInfo) -> Option<JsonRepro> {
+    if r.finding is .Some(f) && (status == "finding" || status == "unverified") {
+        let _ = f
+        return Option.Some(JsonRepro {
+            path: repro_path.clone(),
+            stock_verified: stock.verified,
+            stock_sqlite_version: stock.sqlite_version.clone(),
+            marker: stock.marker.clone(),
+        })
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Text formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn fmt_ms(elapsed_ns: u64) -> str {
+    let whole: u64 = elapsed_ns / 1000000u64
+    let frac: u64 = (elapsed_ns % 1000000u64) / 1000u64
+    let frac_text: str = if frac < 10u64 {
+        "00${frac}"
+    } else if frac < 100u64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${whole}.${frac_text}"
+}
+
+priv fn fmt_version(version: str) -> str {
+    if version.trim().len() == 0 {
+        return "unknown"
+    }
+    version.clone()
+}
+
+priv fn one_line(text: str) -> str {
+    let out: str = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    out.trim().clone()
+}
+
+priv fn shell_safe(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+            b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 44u8 || b == 61u8 || b == 64u8 || b == 43u8 || b == 37u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn shell_quote(s: str) -> str {
+    if shell_safe(s) {
+        return s.clone()
+    }
+    let inner: str = s.replace("'", "'\\''")
+    "'${inner}'"
+}
+
+// ---------------------------------------------------------------------------
+// Error reports
+// ---------------------------------------------------------------------------
 
 pub fn render_error_json(kind: str, message: str) -> str {
-    let _ = kind
-    let _ = message
-    "{\"status\":\"error\",\"error\":\"not implemented\"}"
+    let doc = JsonErrorDoc {
+        tool: "bloodwitness",
+        version: model.TOOL_VERSION.clone(),
+        status: "error",
+        error: JsonErrorBody { kind: kind.clone(), message: message.clone() },
+    }
+    std.json.encode(doc)
+}
+
+pub fn render_error_text(kind: str, message: str) -> str {
+    "bloodwitness: ${kind}: ${message}\n".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Check reports
+// ---------------------------------------------------------------------------
+
+pub fn render_check_json(s: model.Scenario, path: str, r: model.CheckReport, status: str, repro_path: str, stock: StockInfo) -> str {
+    let finding_view: Option<JsonFinding> = if r.finding is .Some(f) {
+        Option.Some(json_finding(s, f))
+    } else {
+        Option.None
+    }
+    let repro_view: Option<JsonRepro> = check_repro_view(r, status, repro_path, stock)
+    let token_view: Option<str> = finding_replay_token(r)
+    let elapsed_ms: f64 = r.elapsed_ns.to_f64() / 1000000.0
+    let per_sec: f64 = if r.elapsed_ns == 0u64 {
+        0.0
+    } else {
+        r.schedules_explored.to_f64() * 1000000000.0 / r.elapsed_ns.to_f64()
+    }
+    let doc = JsonCheckReport {
+        tool: "bloodwitness",
+        version: model.TOOL_VERSION.clone(),
+        scenario: json_scenario(s, path),
+        status: status.clone(),
+        model: JsonModel {
+            engine: ENGINE.clone(),
+            journal_mode: "wal",
+            instances: 2u64,
+            busy_timeout_ms: 0u64,
+            lock_wait_policy: "folded_to_post_commit_order",
+        },
+        exploration: JsonExploration {
+            schedules_explored: r.schedules_explored,
+            schedules_total: r.schedules_total,
+            max_schedules: r.max_schedules,
+            depth: r.depth,
+            max_depth: r.max_depth,
+            bounded: r.bounded,
+            lock_waits: r.lock_waits,
+            stale_snapshots: r.stale_snapshots,
+            tx_failures: r.tx_failures,
+            failing_schedules: r.failing_schedules,
+            single_instance_tested: r.single_instance_tested,
+            serial_orders_tested: r.serial_orders_tested,
+            serial_failures: json_serial_failures(r.serial_failures),
+        },
+        finding: finding_view,
+        repro: repro_view,
+        replay_token: token_view,
+        timing: JsonTiming { elapsed_ms, schedules_per_sec: per_sec },
+    }
+    std.json.encode(doc)
+}
+
+pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, status: str, repro_path: str, stock: StockInfo) -> str {
+    let out: str = ""
+    out.push("bloodwitness ${model.TOOL_VERSION} | engine: ${ENGINE}\n")
+    out.push("scenario: ${s.name} (${path})\n")
+    if s.description.len() > 0u64 {
+        out.push("description: ${s.description}\n")
+    }
+    out.push("model: 2 connections, journal_mode=wal, busy_timeout=0ms, lock_wait_policy=folded_to_post_commit_order\n")
+    out.push("shape: ${s.templates.len()} template(s) x ${s.instances.len()} instance(s), ${r.depth} total step(s), ${s.invariants.len()} invariant(s), max_depth ${r.max_depth}\n")
+    out.push("serial oracle: ${r.single_instance_tested} single-instance check(s), ${r.serial_orders_tested} serial order(s) tested, ${r.serial_failures.len()} failure(s)\n")
+    for sf in r.serial_failures {
+        out.push("  serial failure [${sf.order}]:\n")
+        for v in sf.violations {
+            out.push("    invariant ${v.id}: got=${v.got} expected=${v.expected}\n")
+        }
+    }
+    out.push("bounded schedule exploration: explored ${r.schedules_explored} of ${r.schedules_total} interleavings (depth ${r.depth}, max_schedules ${r.max_schedules})\n")
+    let remaining: u64 = if r.schedules_total > r.schedules_explored {
+        r.schedules_total - r.schedules_explored
+    } else {
+        0u64
+    }
+    if r.bounded {
+        out.push("coverage: BOUNDED - stopped at max_schedules=${r.max_schedules}; ${remaining} of ${r.schedules_total} interleavings were not enumerated. Not exhaustive.\n")
+    } else {
+        out.push("coverage: COMPLETE within this two-instance model - all ${r.schedules_total} interleavings evaluated (exhaustive within this model only, not a general proof).\n")
+    }
+    out.push("activity: lock-waits folded=${r.lock_waits}, stale snapshots=${r.stale_snapshots}, tx failures=${r.tx_failures}, failing schedules=${r.failing_schedules}\n")
+    if r.finding is .Some(f) {
+        out.push("shrink: ${f.initial_actions} -> ${f.final_actions} action(s), replays=${f.shrink_replays}; minimal plan: ${f.plan.len()} step(s)\n")
+    } else {
+        out.push("shrink: not run (no failing schedule)\n")
+    }
+    if r.finding is .Some(f) {
+        if status == "finding" {
+            out.push("FINDING (verified on stock SQLite):\n")
+        } else if status == "unverified" {
+            out.push("CANDIDATE VIOLATION (UNVERIFIED - not reported as a finding):\n")
+        } else {
+            out.push("candidate violation:\n")
+        }
+        out.push("  invariant: ${f.invariant_id}\n")
+        if f.description.len() > 0u64 {
+            out.push("  description: ${f.description}\n")
+        }
+        out.push("  violated:\n")
+        for v in f.violations {
+            out.push("    - ${v.id}: got=${v.got} expected=${v.expected}\n")
+            if v.description.len() > 0u64 {
+                out.push("      ${v.description}\n")
+            }
+        }
+        out.push("  minimal plan (${f.plan.len()} step(s)):\n")
+        for i in 0..f.plan.len() {
+            let a: model.Action = f.plan[i]
+            let info: (str, str) = lookup_step(s, a.conn, a.step)
+            let step_id: str = info.0.clone()
+            let sql: str = info.1.clone()
+            let st: str = "ok"
+            let val: str = ""
+            if i < f.trace.len() && f.trace[i].conn == a.conn && f.trace[i].step == a.step {
+                step_id = f.trace[i].step_id.clone()
+                sql = f.trace[i].sql.clone()
+                st = f.trace[i].status.clone()
+                val = f.trace[i].value.clone()
+            }
+            out.push("    ${i + 1}. [${instance_name(s, a.conn)}] ${step_id} (conn ${a.conn}, step ${a.step}, status=${st}, value=${val})\n")
+            out.push("       SQL: ${sql}\n")
+        }
+        if status == "finding" {
+            out.push("stock verification: VERIFIED with stock SQLite ${fmt_version(stock.sqlite_version)}")
+            if stock.marker.len() > 0u64 {
+                out.push(" (marker: ${one_line(stock.marker)})")
+            }
+            out.push("\n")
+            out.push("repro: ${repro_path}\n")
+            out.push("replay token: ${f.replay_token}\n")
+            out.push("replay command: bloodwitness replay ${shell_quote(path)} ${shell_quote(f.replay_token)}\n")
+            out.push("run repro: python3 ${shell_quote(repro_path)}\n")
+        } else if status == "unverified" {
+            out.push("stock verification: UNVERIFIED - candidate did not reproduce on stock SQLite (sqlite=${fmt_version(stock.sqlite_version)}, exit=${stock.exit_code})\n")
+            let detail: str = one_line(stock.detail)
+            if detail.len() > 0u64 {
+                out.push("  divergence: ${detail}\n")
+            }
+            if stock.marker.len() > 0u64 {
+                out.push("  marker: ${one_line(stock.marker)}\n")
+            }
+            out.push("repro was NOT written to ${repro_path} (any existing file was left untouched); the candidate is not reported as a finding.\n")
+        }
+    } else {
+        out.push("stock verification: not run (no candidate finding)\n")
+    }
+    let per_sec: u64 = if r.elapsed_ns == 0u64 {
+        0u64
+    } else {
+        (r.schedules_explored * 1000000000u64) / r.elapsed_ns
+    }
+    out.push("timing: ${fmt_ms(r.elapsed_ns)} ms, ${per_sec} schedules/sec\n")
+    if status == "finding" {
+        out.push("result: FINDING - verified on stock SQLite; repro written to ${repro_path} (exit 1)\n")
+    } else if status == "unverified" {
+        out.push("result: UNVERIFIED - candidate did not reproduce on stock SQLite; not reported as a finding; repro was not written (exit 2)\n")
+    } else if status == "serial_bug" {
+        out.push("result: SERIAL ORACLE FAILURE - scenario or invariant bug, not a concurrency finding; no interleavings explored (exit 2)\n")
+    } else if status == "bounded_clean" {
+        out.push("result: CLEAN (BOUNDED) - no invariant violation in the ${r.schedules_explored} of ${r.schedules_total} interleavings explored; coverage is incomplete (exit 0)\n")
+    } else if status == "clean" {
+        out.push("result: CLEAN - no invariant violation in all ${r.schedules_total} interleavings (complete within this model) (exit 0)\n")
+    } else {
+        out.push("result: ${status}\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Replay reports
+// ---------------------------------------------------------------------------
+
+priv fn replay_repro_view(status: str, repro_path: str, stock: StockInfo) -> Option<JsonRepro> {
+    if status == "reproduced" || status == "unverified" {
+        return Option.Some(JsonRepro {
+            path: repro_path.clone(),
+            stock_verified: stock.verified,
+            stock_sqlite_version: stock.sqlite_version.clone(),
+            marker: stock.marker.clone(),
+        })
+    }
+    Option.None
+}
+
+pub fn render_replay_json(s: model.Scenario, path: str, token: str, plan: Vec<model.Action>, eval: EvalSummary, status: str, repro_path: str, stock: StockInfo) -> str {
+    let reproduced: bool = status == "reproduced"
+    let output_view: Option<str> = if reproduced {
+        Option.Some(repro_path.clone())
+    } else {
+        Option.None
+    }
+    let doc = JsonReplayReport {
+        tool: "bloodwitness",
+        version: model.TOOL_VERSION.clone(),
+        scenario: json_scenario(s, path),
+        status: status.clone(),
+        token: token.clone(),
+        plan: json_actions(plan),
+        output: output_view,
+        reproduced,
+        violations: json_violations(eval.violations),
+        evaluation: JsonEval {
+            outcome: eval.outcome.clone(),
+            detail: eval.detail.clone(),
+            violations: json_violations(eval.violations),
+            trace: json_trace(s, eval.trace),
+        },
+        stock: json_stock(stock),
+        stock_verified: stock.verified,
+        stock_sqlite_version: stock.sqlite_version.clone(),
+        stock_marker: stock.marker.clone(),
+        repro: replay_repro_view(status, repro_path, stock),
+        replay_token: token.clone(),
+    }
+    std.json.encode(doc)
+}
+
+pub fn render_replay_text(s: model.Scenario, path: str, token: str, plan: Vec<model.Action>, eval: EvalSummary, status: str, repro_path: str, stock: StockInfo) -> str {
+    let out: str = ""
+    out.push("bloodwitness ${model.TOOL_VERSION} | engine: ${ENGINE}\n")
+    out.push("scenario: ${s.name} (${path})\n")
+    out.push("replay token: ${token}\n")
+    out.push("plan: ${plan.len()} action(s)\n")
+    let schedule: Vec<JsonScheduleStep> = json_schedule(s, plan, eval.trace)
+    for i in 0..schedule.len() {
+        out.push("  ${i + 1}. [${schedule[i].instance}] ${schedule[i].step_id} (conn ${schedule[i].conn}, step ${schedule[i].step}, status=${schedule[i].status}, value=${schedule[i].value})\n")
+        out.push("     SQL: ${schedule[i].sql}\n")
+    }
+    out.push("evaluation: outcome=${eval.outcome}")
+    if eval.detail.len() > 0u64 {
+        out.push(" (${eval.detail})")
+    }
+    out.push(", violations=${eval.violations.len()}\n")
+    for v in eval.violations {
+        out.push("  violated invariant ${v.id}: got=${v.got} expected=${v.expected}\n")
+    }
+    if status == "reproduced" {
+        out.push("stock verification: VERIFIED with stock SQLite ${fmt_version(stock.sqlite_version)}")
+        if stock.marker.len() > 0u64 {
+            out.push(" (marker: ${one_line(stock.marker)})")
+        }
+        out.push("\n")
+        out.push("repro: ${repro_path}\n")
+        out.push("run repro: python3 ${shell_quote(repro_path)}\n")
+        out.push("result: REPRODUCED - token plan violated an invariant and reproduced on stock SQLite; repro written to ${repro_path} (exit 1)\n")
+    } else if status == "unverified" {
+        out.push("stock verification: UNVERIFIED - candidate did not reproduce on stock SQLite (sqlite=${fmt_version(stock.sqlite_version)}, exit=${stock.exit_code})\n")
+        let detail: str = one_line(stock.detail)
+        if detail.len() > 0u64 {
+            out.push("  divergence: ${detail}\n")
+        }
+        if stock.marker.len() > 0u64 {
+            out.push("  marker: ${one_line(stock.marker)}\n")
+        }
+        out.push("repro was NOT written to ${repro_path} (any existing file was left untouched); the candidate is not reported as reproduced.\n")
+        out.push("result: UNVERIFIED - candidate did not reproduce on stock SQLite; not reported as a finding; repro was not written (exit 2)\n")
+    } else {
+        out.push("stock verification: not run (token did not reproduce a violation)\n")
+        out.push("result: NOT REPRODUCED - token did not reproduce a violation on the scenario model (exit 2)\n")
+    }
+    out
 }

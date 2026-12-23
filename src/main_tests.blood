@@ -1,0 +1,73 @@
+namespace bloodwitness;
+
+test "cli parsers accept flags anywhere and -- ends flags" {
+    let o: CheckOpts = try {
+        parse_check_opts(["examples/booking.toml", "--json", "--max-schedules", "25", "--repro", "out/repro.py", "--python", "/usr/bin/python3"], "python3")?
+    } catch {
+        CmdError { .. } => CheckOpts { scenario_path: "", json: false, max_schedules: Option.None, repro_path: "", python_exe: "" },
+    }
+    assert o.scenario_path == "examples/booking.toml"
+    assert o.json
+    assert o.max_schedules == Option.Some(25u64)
+    assert o.repro_path == "out/repro.py"
+    assert o.python_exe == "/usr/bin/python3"
+
+    let o2: CheckOpts = try {
+        parse_check_opts(["--max-schedules", "7", "examples/booking.toml"], "py")?
+    } catch {
+        CmdError { .. } => CheckOpts { scenario_path: "", json: false, max_schedules: Option.None, repro_path: "", python_exe: "" },
+    }
+    assert o2.max_schedules == Option.Some(7u64)
+    assert o2.scenario_path == "examples/booking.toml"
+
+    let o3: CheckOpts = try {
+        parse_check_opts(["--", "--weird.toml"], "py")?
+    } catch {
+        CmdError { .. } => CheckOpts { scenario_path: "", json: false, max_schedules: Option.None, repro_path: "", python_exe: "" },
+    }
+    assert o3.scenario_path == "--weird.toml"
+
+    let bad1: bool = try { let _ = parse_check_opts(["--max-schedules", "0", "x"], "py")?; false } catch { CmdError { kind, .. } => kind == "usage" }
+    assert bad1
+    let bad2: bool = try { let _ = parse_check_opts(["x", "--bogus"], "py")?; false } catch { CmdError { kind, .. } => kind == "usage" }
+    assert bad2
+    let bad3: bool = try { let _ = parse_check_opts(["x", "extra"], "py")?; false } catch { CmdError { kind, .. } => kind == "usage" }
+    assert bad3
+    let bad4: bool = try { let _ = parse_check_opts(["x", "--repro"], "py")?; false } catch { CmdError { kind, .. } => kind == "usage" }
+    assert bad4
+}
+
+test "init and replay arg parsers and default trace names" {
+    assert default_name_from_path("traces/My-Trace.JSON") == "my_trace"
+    assert default_name_from_path("/tmp/Booking.sql") == "booking"
+    assert default_name_from_path("booking.trace.txt") == "booking_trace"
+    assert default_name_from_path("") == "trace"
+    assert default_name_from_path("---.txt") == "trace"
+    assert !wants_json(["--", "--json"])
+    assert wants_json(["check", "--json", "s.toml"])
+
+    let o: InitOpts = try {
+        parse_init_opts(["trace.txt", "-o", "out/scenario.toml", "--name", "custom"])?
+    } catch {
+        CmdError { .. } => InitOpts { trace_path: "", output: Option.None, name: Option.None },
+    }
+    assert o.trace_path == "trace.txt"
+    assert o.output == Option.Some("out/scenario.toml")
+    assert o.name == Option.Some("custom")
+
+    let r: ReplayOpts = try {
+        parse_replay_opts(["--json", "s.toml", "bw1:2:0.0,1.0", "--repro", "r.py"], "py")?
+    } catch {
+        CmdError { .. } => ReplayOpts { scenario_path: "", token: "", json: false, repro_path: "", python_exe: "" },
+    }
+    assert r.scenario_path == "s.toml"
+    assert r.token == "bw1:2:0.0,1.0"
+    assert r.json
+    assert r.repro_path == "r.py"
+    assert r.python_exe == "py"
+
+    let bad: bool = try { let _ = parse_replay_opts(["s.toml", "tok", "--max-schedules", "5"], "py")?; false } catch { CmdError { kind, .. } => kind == "usage" }
+    assert bad
+    let badinit: bool = try { let _ = parse_init_opts(["trace.txt", "--json"])?; false } catch { CmdError { kind, .. } => kind == "usage" }
+    assert badinit
+}
