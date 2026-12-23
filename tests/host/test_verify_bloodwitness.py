@@ -401,6 +401,32 @@ def scenario_path_in(directory, text, filename="scenario.toml"):
 # Generic assertions / helpers
 # ---------------------------------------------------------------------------
 
+def _is_explicit_non_goal_line(text, start):
+    """True iff the line containing offset `start` is a bullet under an explicit
+    non-goals / 'Not in v0.1' / out-of-scope markdown heading.
+
+    This keeps the honesty audit strict for claims/reports while allowing honest
+    non-goal lists such as README's "Not in v0.1" section bullet that names
+    '"Jepsen" branding, and unqualified "exhaustive" or "SQLite-faithful" claims.'
+    """
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", start)
+    line = text[line_start:] if line_end == -1 else text[line_start:line_end]
+    stripped = line.lstrip()
+    bullet = bool(re.match(r"(?:[-*+]\s+|\d+[.)]\s+)", stripped))
+    if not bullet:
+        return False
+    heading = ""
+    for raw in text[:line_start].splitlines():
+        st = raw.strip()
+        if st.startswith("#"):
+            heading = st.lstrip("#").strip().lower()
+    return any(
+        phrase in heading
+        for phrase in ("not in v0.1", "not in v1", "non-goal", "non-goals", "out of scope", "explicit non-goals")
+    )
+
+
 def assert_no_banned_overclaims(text, context):
     patterns = [
         (r"\bproofs?\b", False, "proof"),
@@ -415,6 +441,8 @@ def assert_no_banned_overclaims(text, context):
     ]
     for pattern, qualified_ok, label in patterns:
         for match in re.finditer(pattern, text, re.IGNORECASE):
+            if _is_explicit_non_goal_line(text, match.start()):
+                continue
             before = text[max(0, match.start() - 70):match.start()].lower()
             after = text[match.end():match.end() + 70].lower()
             window = before + " " + after
@@ -423,6 +451,8 @@ def assert_no_banned_overclaims(text, context):
                 window,
             )
             if negated:
+                continue
+            if re.search(r"\b(non-goal|non-goals|not in v0\.1|branding)\b", window):
                 continue
             if qualified_ok and re.search(r"\b(within|model|bounded|scope|two-instance|two instance)\b", window):
                 continue
@@ -588,9 +618,19 @@ def inspect_repro_source(source, scenario_name, invariant_id="no_double_booking"
     require(re.search(r"timeout\s*=\s*0(?:\.0)?", source), "repro must use timeout=0.0 (or 0)")
     require(re.search(r"journal_mode\s*=\s*WAL|PRAGMA\s+journal_mode\s*=\s*WAL", source, re.IGNORECASE), "repro must set journal_mode=WAL")
     require(re.search(r"busy_timeout\s*=\s*0", source, re.IGNORECASE), "repro must set busy_timeout=0")
-    require(re.search(r"sys\.exit\(\s*1\s*\)", source), "repro must exit 1 on violation")
-    require(re.search(r"sys\.exit\(\s*2\s*\)", source), "repro must exit 2 on sqlite3 error")
-    require(re.search(r"sys\.exit\(\s*0\s*\)|return\s+0|exit", source), "repro must have clean exit path")
+    require("sys.exit" in source, "repro must terminate via sys.exit(...)")
+    require(
+        re.search(r"\bsys\.exit\(\s*1\s*\)|\breturn\s+1\b", source) is not None,
+        "repro must exit/return 1 on violation",
+    )
+    require(
+        re.search(r"\bsys\.exit\(\s*2\s*\)|\breturn\s+2\b", source) is not None,
+        "repro must exit/return 2 on sqlite3 error",
+    )
+    require(
+        re.search(r"\bsys\.exit\(\s*0\s*\)|\breturn\s+0\b", source) is not None,
+        "repro must have clean exit/return 0 path",
+    )
     require(invariant_id in source, f"repro source missing invariant id {invariant_id!r}")
     assert_no_banned_overclaims(" ".join(lines), "emitted repro source")
 
@@ -1094,6 +1134,8 @@ def serial_oracle_fixtures():
         obj = parse_json_strict(proc.stdout, proc, "serial single")
         require(obj.get("status") == "serial_bug", f"status must be serial_bug, got {obj.get('status')!r}", proc)
         require(obj.get("finding") is None, "serial_bug must not have finding", proc)
+        require(aux_field(obj, "repro") is None, "serial_bug JSON repro must be null", proc)
+        require(aux_field(obj, "replay_token") is None, "serial_bug JSON replay_token must be null", proc)
         exp = obj["exploration"]
         require(exp.get("schedules_explored") == 0, "serial failure must explore zero schedules", proc)
         sfs = exp.get("serial_failures")
@@ -1273,26 +1315,46 @@ def guard_operators_and_undefined_vars():
         wd = mkwork("guard_false")
         schema = "CREATE TABLE t(x INTEGER);"
         invalid = "SELECT * FROM no_such_guard_table"
-        steps = [make_step("read", "SELECT 0", save="v")]
-        false_guards = [
-            make_when("v", "eq", 5),
-            make_when("v", "ne", 0),
-            make_when("v", "lt", 0),
-            make_when("v", "le", -1),
-            make_when("v", "gt", 0),
-            make_when("v", "ge", 1),
-            make_when("v", None, 5),
-            make_when("missing_var", "eq", 0),
+        # Split the 8 false-guard checks across two templates (read prelude counted
+        # per template): 2 templates x 5 steps = 10 total steps <= default max_depth 16,
+        # C(10,5)=252 <= default max_schedules 1000, so the run is fully explored clean.
+        steps_a = [make_step("read", "SELECT 0", save="v")]
+        steps_b = [make_step("read", "SELECT 0", save="v")]
+        false_guards_a = [
+            ("eq_false", make_when("v", "eq", 5)),
+            ("ne_false", make_when("v", "ne", 0)),
+            ("lt_false", make_when("v", "lt", 0)),
+            ("le_false", make_when("v", "le", -1)),
         ]
-        for i, when in enumerate(false_guards):
-            steps.append(make_step(f"skip{i}", invalid, when=when))
-        tmpl = make_template("one", steps)
-        scn = scenario_path_in(wd, default_scenario(name=toml_str("guard_false"), schema=toml_str(schema), templates=tmpl))
+        false_guards_b = [
+            ("gt_false", make_when("v", "gt", 0)),
+            ("ge_false", make_when("v", "ge", 1)),
+            ("default_eq_false", make_when("v", None, 5)),
+            ("undefined_var_false", make_when("missing_var", "eq", 0)),
+        ]
+        for label, when in false_guards_a:
+            steps_a.append(make_step(label, invalid, when=when))
+        for label, when in false_guards_b:
+            steps_b.append(make_step(label, invalid, when=when))
+        tmpl = make_template("one", steps_a) + "\n\n" + make_template("two", steps_b)
+        insts = make_instance("T1", "one") + "\n\n" + make_instance("T2", "two")
+        scn = scenario_path_in(
+            wd,
+            default_scenario(
+                name=toml_str("guard_false"),
+                schema=toml_str(schema),
+                templates=tmpl,
+                instances=insts,
+            ),
+        )
         proc = run_bin(["check", str(scn), "--json"], cwd=wd, timeout=CHECK_TIMEOUT)
         require(proc.returncode == 0, "false guards (including undefined var) must skip and stay clean", proc)
         obj = parse_json_strict(proc.stdout, proc, "guard false")
         require(obj.get("status") == "clean", "guard false status must be clean", proc)
         require(obj.get("finding") is None, "guard false no finding", proc)
+        exp = obj["exploration"]
+        require(exp.get("bounded") is False, "false-guard fixture should be fully explored, not capped", proc)
+        require(exp.get("depth") == 10 and exp.get("schedules_total") == 252, f"false-guard fixture size changed: {exp}", proc)
 
     def true_guard(label, when):
         wd = mkwork(f"guard_true_{label}")
@@ -1354,10 +1416,12 @@ def sql_classification_forms_and_save_errors():
     def clean_forms():
         wd = mkwork("sql_forms")
         schema = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        # 6 steps/template => total 12 steps, C(12,6)=924 <= default max_schedules 1000,
+        # so the clean run is complete/unbounded while covering: trailing semicolon,
+        # leading -- comment, multi-line string literal with internal ';' and '?',
+        # WITH/VALUES saves feeding false guards, and literal '?' with zero placeholders.
         steps = [
-            make_step("semi", "SELECT 1;"),
-            make_step("comment", "-- leading comment\nSELECT 'a;b?c'"),
-            make_step("multiline", "SELECT 'line1\nline2'"),
+            make_step("semi_comment_multiline", "-- leading comment\nSELECT 'line1\nline2;a;b?c' AS x;"),
             make_step("with_save", "WITH q AS (SELECT 1 AS x) SELECT x FROM q", save="w"),
             make_step("skip_with", "SELECT * FROM no_such_with_guard", when=make_when("w", "eq", 999)),
             make_step("values_save", "VALUES (7)", save="seven"),
@@ -1371,6 +1435,8 @@ def sql_classification_forms_and_save_errors():
         obj = parse_json_strict(proc.stdout, proc, "sql forms")
         require(obj.get("status") == "clean", "SQL forms status must be clean", proc)
         require(obj.get("finding") is None, "SQL forms no finding", proc)
+        exp = obj["exploration"]
+        require(exp.get("bounded") is False and exp.get("schedules_explored") == 924, f"SQL forms fixture should be fully explored (924 schedules): {exp}", proc)
 
     def pragma_exec():
         # Per current AGENTS.md contract: PRAGMA steps are executed with exec (rows discarded),
@@ -1827,13 +1893,19 @@ def special_chars_toml_python_json_escaping():
     weird_desc = 'line1\nline2 "quoted" \\ backslash\t café'
     schema = "CREATE TABLE t(k TEXT);"
     data = "INSERT INTO t(k) VALUES ('base \"q\" \\ café');"
+    # Seed 1 row.  Check counts ALL rows (with a weird literal predicate that is
+    # always true) and saves existing.  Guard existing eq 1:
+    #   single:  1 -> insert -> 2 (invariant expected 2 passes)
+    #   serial:  1 -> insert -> 2; second sees 2 -> skips -> 2 (passes)
+    #   concurrent: both checks see 1 -> both insert -> 3 (violates expected 2)
+    check_sql = (
+        "-- leading comment\n"
+        "SELECT count(*) FROM t\n"
+        "WHERE k IS NOT NULL AND 'base \"q\" \\ café; ? semi\nline2' IS NOT NULL"
+    )
     steps = [
-        make_step(
-            "check",
-            "-- leading comment\nSELECT count(*) FROM t WHERE k = 'base \"q\" \\ café'",
-            save="existing",
-        ),
-        make_step("insert", "INSERT INTO t(k)\nVALUES (?)", when=make_when("existing", "eq", 0)),
+        make_step("check", check_sql, save="existing"),
+        make_step("insert", "INSERT INTO t(k)\nVALUES (?)", when=make_when("existing", "eq", 1)),
     ]
     tmpl = make_template("one", steps)
     insts = (
@@ -1841,7 +1913,7 @@ def special_chars_toml_python_json_escaping():
         + "\n\n"
         + make_instance("T2", "one", params=['bob "y" \\ café\nline3'])
     )
-    inv = make_invariant("no_dup", "SELECT count(*) FROM t", expected=1, description=weird_desc)
+    inv = make_invariant("no_dup", "SELECT count(*) FROM t", expected=2, description=weird_desc)
     text = build_scenario(
         name=toml_str(weird_name),
         description=toml_str(weird_desc),
@@ -1862,7 +1934,7 @@ def special_chars_toml_python_json_escaping():
     require(finding is not None and finding.get("invariant_id") == "no_dup", "special-char finding invariant mismatch", proc)
     v = finding["violations"][0]
     require(str(v.get("got", "")).strip() == "3", f"special-char violation got must be 3, got {v!r}", proc)
-    require(str(v.get("expected", "")).strip() == "1", f"special-char violation expected must be 1, got {v!r}", proc)
+    require(str(v.get("expected", "")).strip() == "2", f"special-char violation expected must be 2, got {v!r}", proc)
     token = aux_field(obj, "replay_token")
     require(isinstance(token, str) and len(parse_token(token)) == 4, f"special-char token invalid: {token!r}", proc)
     repro_path = wd / "nested" / "weird out.py"
@@ -1871,7 +1943,7 @@ def special_chars_toml_python_json_escaping():
     require("alice" in source and "bob" in source, "special-char repro source missing bound params")
     # Directly execute emitted repro under stock Python with unicode/quotes/newlines.
     rundir = mkwork("special_chars_run")
-    rproc, match = direct_run_booking_repro(repro_path, rundir, invariant_id="no_dup", expected_got="3", expected_expected="1")
+    rproc, match = direct_run_booking_repro(repro_path, rundir, invariant_id="no_dup", expected_got="3", expected_expected="2")
     require("BLOODWITNESS_REPRO: invariant no_dup violated" in rproc.stdout, "special repro marker mismatch", rproc)
     # Error JSON escaping with quotes/backslash in path and malformed content.
     bad_dir = wd / 'dir "quoted" \\ back'
@@ -2052,6 +2124,7 @@ def stock_verification_hard_rule():
         require(obj.get("status") == "unverified", f"status must be unverified, got {obj.get('status')!r}", proc)
         require(obj.get("finding") is None, f"unverified must not report finding, got {obj.get('finding')!r}", proc)
         require(aux_field(obj, "repro") is None, "unverified JSON repro must be null (no false repro reported)", proc)
+        require(aux_field(obj, "replay_token") is None, "unverified JSON replay_token must be null", proc)
         require(sentinel.read_text(encoding="utf-8") == "FALSE-SENTINEL", "unverified check overwrote sentinel repro")
         probe = wd / ".blood" / "verify.py"
         require(probe.exists(), "unverified check should have created probe .blood/verify.py")
@@ -2075,6 +2148,13 @@ def stock_verification_hard_rule():
             f"unverified text mode needs clear divergence/unverified message: stdout={proc.stdout!r} stderr={proc.stderr!r}",
             proc,
         )
+        require("unverified" in combined, "unverified text mode must label result UNVERIFIED", proc)
+        require(
+            "not reported as a finding" in combined or "not a finding" in combined,
+            "unverified text mode must say candidate is not reported as a finding",
+            proc,
+        )
+        require("candidate" in combined, "unverified text mode should frame rejected candidate explicitly", proc)
         require(not (wd / "new_repro.py").exists(), "unverified check should not create repro path")
 
     def missing_python():
