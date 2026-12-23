@@ -75,16 +75,20 @@ priv fn serial_plan(
     plan
 }
 
-/// Call the engine with a fresh unique run id drawn from the shared counter.
+/// Call the engine with a fresh unique run id drawn from the shared counter, in a file system of
+/// its own: in a shared one, the files and descriptor slots of finished runs stay behind and slow
+/// down every later run.
 priv fn eval_plan(
     s: model.Scenario,
     template: Vec<u8>,
     plan: Vec<model.Action>,
     mut next_run_id: u64,
-) -> model.EvalOutcome needs { std.sys.Fs } fails { model.Error } {
+) -> model.EvalOutcome fails { model.Error } {
     let run_id: u64 = next_run_id
     next_run_id += 1u64
-    engine.evaluate_plan(s, template, plan, run_id)?
+    provide { std.sys.MemFs } {
+        engine.evaluate_plan(s, template, plan, run_id)?
+    }
 }
 
 priv fn serial_synthetic(order: str, got: str) -> model.SerialFailure {
@@ -170,7 +174,7 @@ priv fn eval_candidate(
     template: Vec<u8>,
     plan: Vec<model.Action>,
     mut next_run_id: u64,
-) -> Option<model.EvalOutcome> needs { std.sys.Fs } {
+) -> Option<model.EvalOutcome> {
     try {
         let outcome: model.EvalOutcome = eval_plan(s, template, plan, mut next_run_id)?
         Option.Some(outcome)
@@ -201,7 +205,7 @@ priv fn serially_clean(
     template: Vec<u8>,
     plan: Vec<model.Action>,
     mut next_run_id: u64,
-) -> bool needs { std.sys.Fs } {
+) -> bool {
     let first: Vec<model.Action> = actions_of(plan, 0u64)
     let second: Vec<model.Action> = actions_of(plan, 1u64)
     if first.len() == 0u64 || second.len() == 0u64 { return false }

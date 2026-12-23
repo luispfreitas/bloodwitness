@@ -282,12 +282,12 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
    `std.perf.now_ns()` (or `std.sys.Clock.now()`; use whatever compiles in native tests
    with only Fs? `std.perf.now_ns` works — verify). `elapsed_ns` in report.
 
-Important: all evaluations in one `run_check` share ambient Fs (MemFs in tests; host Fs in
-CLI) and run IDs must be unique across serial + exploration + shrink. The template path is
-`/bw-template.db`; run paths `/bw-run-<id>.db`. The host CLI should run with real Fs; do
-not leave thousands of files in project root: evaluate_plan writes under ambient Fs; in
-the CLI, wrap the whole `run_check` in `provide { std.sys.MemFs }` so all scratch DB files
-stay in memory and only scenario input/output use host Fs! (Important for CLI.)
+Important: the template is built in the ambient Fs at `/bw-template.db`. Each evaluation in a
+`run_check` gets a `provide { std.sys.MemFs }` of its own for `/bw-run-<id>.db`; run IDs are
+unique across serial + exploration + shrink all the same. In one shared MemFs the files and
+descriptor slots of finished runs stay behind, and the time per schedule grows with the number
+of schedules. The CLI wraps the whole `run_check` in `provide { std.sys.MemFs }`, so all scratch
+DB files stay in memory and only scenario input/output use host Fs.
 
 ## 4. Repro emitter & stock verifier (`src/repro.blood`)
 

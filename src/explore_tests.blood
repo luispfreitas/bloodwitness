@@ -457,3 +457,13 @@ test "stale-snapshot aborts become a finding only when the scenario says fail" {
         assert f.trace[f.trace.len() - 1u64].status == "stale_snapshot"
     }
 }
+
+test "a check leaves no run databases behind to slow down later runs" {
+    provide { std.sys.MemFs } {
+        let report: model.CheckReport = run_check(booking_scenario(), Option.None)?
+        assert report.schedules_explored == 6u64
+        for entry in std.sys.Fs.list("/")? {
+            assert !entry.name.contains("bw-run")
+        }
+    }
+}
