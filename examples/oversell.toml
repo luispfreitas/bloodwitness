@@ -1,0 +1,55 @@
+# bloodwitness scenario: inventory oversell (stale-read check-then-act)
+#
+# One widget is in stock. Two buyers each read the available quantity, then
+# (when their read said stock was available) record an order and decrement
+# stock. The read and the write are separate autocommit statements, so both
+# buyers can read qty = 1 and both decrement, leaving stock at -1.
+
+version = 1
+name = "oversell"
+description = "Inventory oversell: two buyers read stock=1 and both decrement it to -1."
+
+schema = """
+CREATE TABLE stock (
+  sku TEXT PRIMARY KEY,
+  qty INTEGER NOT NULL
+);
+CREATE TABLE orders (
+  id INTEGER PRIMARY KEY,
+  sku TEXT NOT NULL,
+  buyer TEXT NOT NULL,
+  qty INTEGER NOT NULL
+);
+"""
+
+data = """
+INSERT INTO stock(sku, qty) VALUES ('widget', 1);
+"""
+
+[[templates]]
+name = "buy"
+steps = [
+  { id = "check", sql = "SELECT qty FROM stock WHERE sku = ?", save = "available" },
+  { id = "order", sql = "INSERT INTO orders(sku, buyer, qty) VALUES (?, ?, 1)", when = { var = "available", op = "ge", value = 1 } },
+  { id = "reserve", sql = "UPDATE stock SET qty = qty - 1 WHERE sku = ?", when = { var = "available", op = "ge", value = 1 } },
+]
+
+[[instances]]
+name = "T1"
+template = "buy"
+params = ["widget", "alice"]
+
+[[instances]]
+name = "T2"
+template = "buy"
+params = ["widget", "bob"]
+
+[[invariants]]
+id = "stock_non_negative"
+description = "Stock must never go negative; selling more than available is an oversell."
+sql = "SELECT count(*) FROM stock WHERE qty < 0"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16

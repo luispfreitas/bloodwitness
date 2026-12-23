@@ -1,0 +1,55 @@
+# bloodwitness scenario: job queue double claim (check-then-act)
+#
+# One pending job sits in the queue. Two workers each count existing claims for
+# job 1, and when that count is zero they insert a claim row and mark the job
+# claimed. The count and insert are separate autocommit statements, so both
+# workers can see zero claims and both record a claim for the same job.
+
+version = 1
+name = "job_queue"
+description = "Job queue double claim: two workers both observe zero claims and both claim job 1."
+
+schema = """
+CREATE TABLE jobs (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL
+);
+CREATE TABLE claims (
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER NOT NULL,
+  worker TEXT NOT NULL
+);
+"""
+
+data = """
+INSERT INTO jobs(id, name, status) VALUES (1, 'send-invoice', 'pending');
+"""
+
+[[templates]]
+name = "claim"
+steps = [
+  { id = "check", sql = "SELECT count(*) FROM claims WHERE job_id = 1", save = "claimed" },
+  { id = "claim", sql = "INSERT INTO claims(job_id, worker) VALUES (1, ?)", when = { var = "claimed", op = "eq", value = 0 } },
+  { id = "mark", sql = "UPDATE jobs SET status = 'claimed' WHERE id = 1", when = { var = "claimed", op = "eq", value = 0 } },
+]
+
+[[instances]]
+name = "T1"
+template = "claim"
+params = ["worker-a"]
+
+[[instances]]
+name = "T2"
+template = "claim"
+params = ["worker-b"]
+
+[[invariants]]
+id = "no_duplicate_claim"
+description = "A job may be claimed by at most one worker."
+sql = "SELECT count(*) FROM (SELECT job_id FROM claims GROUP BY job_id HAVING count(*) > 1)"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16

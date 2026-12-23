@@ -1,0 +1,52 @@
+# bloodwitness scenario: stale snapshot, not a finding
+#
+# Two connections open explicit DEFERRED transactions, read the balance and
+# then try to withdraw 10. Both transactions cannot commit a write against the
+# same starting snapshot: the newer transaction's write is rejected by SQLite
+# WAL with SQLITE_BUSY_SNAPSHOT. Even in the serialized schedules both
+# withdrawals succeed (100 -> 90 -> 80), so no invariant is ever violated.
+# This scenario exercises stale-snapshot classification and should be clean
+# with stale_snapshots > 0.
+
+version = 1
+name = "stale_snapshot"
+description = "Stale snapshot under explicit DEFERRED transactions: one writer aborts instead of corrupting the balance."
+
+schema = """
+CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY,
+  owner TEXT NOT NULL,
+  balance INTEGER NOT NULL
+);
+"""
+
+data = """
+INSERT INTO accounts(id, owner, balance) VALUES (1, 'alice', 100);
+"""
+
+[[templates]]
+name = "withdraw"
+steps = [
+  { id = "begin", sql = "BEGIN DEFERRED" },
+  { id = "check", sql = "SELECT balance FROM accounts WHERE id = 1", save = "balance" },
+  { id = "debit", sql = "UPDATE accounts SET balance = balance - 10 WHERE id = 1", when = { var = "balance", op = "ge", value = 10 } },
+  { id = "commit", sql = "COMMIT" },
+]
+
+[[instances]]
+name = "T1"
+template = "withdraw"
+
+[[instances]]
+name = "T2"
+template = "withdraw"
+
+[[invariants]]
+id = "no_negative_balance"
+description = "No account balance may ever go negative."
+sql = "SELECT count(*) FROM accounts WHERE balance < 0"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16

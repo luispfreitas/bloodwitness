@@ -1,0 +1,57 @@
+# bloodwitness scenario: ledger withdrawal race fixed with BEGIN IMMEDIATE
+#
+# Same withdrawal logic as ledger.toml, wrapped in BEGIN IMMEDIATE ... COMMIT.
+# The second withdrawal waits for the first to commit, then reads balance = 20,
+# fails the enough-money guard and skips both the debit and the ledger row.
+
+version = 1
+name = "ledger_fixed"
+description = "Ledger withdrawal race fixed: BEGIN IMMEDIATE serializes the balance check and debit."
+
+schema = """
+CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY,
+  owner TEXT NOT NULL,
+  balance INTEGER NOT NULL
+);
+CREATE TABLE withdrawals (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL,
+  channel TEXT NOT NULL
+);
+"""
+
+data = """
+INSERT INTO accounts(id, owner, balance) VALUES (1, 'alice', 100);
+"""
+
+[[templates]]
+name = "withdraw"
+steps = [
+  { id = "begin", sql = "BEGIN IMMEDIATE" },
+  { id = "check", sql = "SELECT balance FROM accounts WHERE id = 1", save = "balance" },
+  { id = "debit", sql = "UPDATE accounts SET balance = balance - ? WHERE id = 1", when = { var = "balance", op = "ge", value = 80 } },
+  { id = "record", sql = "INSERT INTO withdrawals(account_id, amount, channel) VALUES (1, ?, ?)", when = { var = "balance", op = "ge", value = 80 } },
+  { id = "commit", sql = "COMMIT" },
+]
+
+[[instances]]
+name = "T1"
+template = "withdraw"
+params = [80, "atm"]
+
+[[instances]]
+name = "T2"
+template = "withdraw"
+params = [80, "mobile"]
+
+[[invariants]]
+id = "no_negative_balance"
+description = "No account balance may ever go negative."
+sql = "SELECT count(*) FROM accounts WHERE balance < 0"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16

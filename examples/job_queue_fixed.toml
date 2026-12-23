@@ -1,0 +1,56 @@
+# bloodwitness scenario: job queue double claim fixed with BEGIN IMMEDIATE
+#
+# Same claim logic as job_queue.toml, wrapped in BEGIN IMMEDIATE ... COMMIT.
+# The second worker waits for the first commit, then counts one existing claim
+# and skips both the claim insert and the job status update.
+
+version = 1
+name = "job_queue_fixed"
+description = "Job queue double claim fixed: BEGIN IMMEDIATE serializes the claim check and insert."
+
+schema = """
+CREATE TABLE jobs (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL
+);
+CREATE TABLE claims (
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER NOT NULL,
+  worker TEXT NOT NULL
+);
+"""
+
+data = """
+INSERT INTO jobs(id, name, status) VALUES (1, 'send-invoice', 'pending');
+"""
+
+[[templates]]
+name = "claim"
+steps = [
+  { id = "begin", sql = "BEGIN IMMEDIATE" },
+  { id = "check", sql = "SELECT count(*) FROM claims WHERE job_id = 1", save = "claimed" },
+  { id = "claim", sql = "INSERT INTO claims(job_id, worker) VALUES (1, ?)", when = { var = "claimed", op = "eq", value = 0 } },
+  { id = "mark", sql = "UPDATE jobs SET status = 'claimed' WHERE id = 1", when = { var = "claimed", op = "eq", value = 0 } },
+  { id = "commit", sql = "COMMIT" },
+]
+
+[[instances]]
+name = "T1"
+template = "claim"
+params = ["worker-a"]
+
+[[instances]]
+name = "T2"
+template = "claim"
+params = ["worker-b"]
+
+[[invariants]]
+id = "no_duplicate_claim"
+description = "A job may be claimed by at most one worker."
+sql = "SELECT count(*) FROM (SELECT job_id FROM claims GROUP BY job_id HAVING count(*) > 1)"
+expected = 0
+
+[limits]
+max_schedules = 1000
+max_depth = 16

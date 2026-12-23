@@ -1,0 +1,10 @@
+# Sample text trace for `bloodwitness init`.
+# Two concurrent withdrawals of 80 from account 1.
+T1: BEGIN IMMEDIATE
+T1: SELECT balance FROM accounts WHERE id = 1
+T1: UPDATE accounts SET balance = balance - 80 WHERE id = 1
+T1: COMMIT
+T2: BEGIN IMMEDIATE
+T2: SELECT balance FROM accounts WHERE id = 1
+T2: UPDATE accounts SET balance = balance - 80 WHERE id = 1
+T2: COMMIT

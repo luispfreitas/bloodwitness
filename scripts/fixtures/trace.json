@@ -1,0 +1,12 @@
+{
+  "statements": [
+    { "tx": "T1", "sql": "BEGIN IMMEDIATE" },
+    { "tx": "T1", "sql": "SELECT balance FROM accounts WHERE id = 1" },
+    { "tx": "T1", "sql": "UPDATE accounts SET balance = balance - 80 WHERE id = 1" },
+    { "tx": "T1", "sql": "COMMIT" },
+    { "tx": "T2", "sql": "BEGIN IMMEDIATE" },
+    { "tx": "T2", "sql": "SELECT balance FROM accounts WHERE id = 1" },
+    { "tx": "T2", "sql": "UPDATE accounts SET balance = balance - 80 WHERE id = 1" },
+    { "tx": "T2", "sql": "COMMIT" }
+  ]
+}
