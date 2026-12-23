@@ -1,0 +1,70 @@
+name: bloodwitness check
+description: >-
+  Build bloodwitness from source and check SQLite concurrency scenarios. Fails on a finding
+  that reproduces on stock sqlite3, and on a scenario that cannot be checked. The Python repro
+  of each finding is written to bloodwitness-repros in the runner's temporary directory.
+
+inputs:
+  scenarios:
+    description: >-
+      Scenario files, one path or glob per line, relative to the workspace. A line that
+      matches nothing is an error. Stale-snapshot aborts pass unless the scenario sets
+      on_stale_snapshot = "fail".
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+      with:
+        # Read the toolchain pin from this action's package.blood, not from the caller's.
+        working-directory: ${{ github.action_path }}
+
+    - name: Build bloodwitness
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        cd "$ACTION_PATH"
+        blood pkg fetch
+        blood build --release -o "$RUNNER_TEMP/bloodwitness"
+
+    - name: Check scenarios
+      shell: bash
+      env:
+        SCENARIOS: ${{ inputs.scenarios }}
+      run: |
+        # The exit code of each check is read below, so do not stop at the first failure.
+        set +e
+        shopt -s globstar nullglob
+        IFS= # a line is one pattern, even with spaces in it
+        repros="$RUNNER_TEMP/bloodwitness-repros"
+        mkdir -p "$repros"
+        failed=0 checked=0
+        while read -r pattern; do
+          [ -n "$pattern" ] || continue
+          files=($pattern)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no scenario matches '$pattern'"
+            failed=1
+          fi
+          for file in "${files[@]}"; do
+            name="${file%.toml}"
+            echo "::group::$file"
+            "$RUNNER_TEMP/bloodwitness" check "$file" --repro "$repros/${name//[^A-Za-z0-9.-]/_}.py"
+            rc=$?
+            echo "::endgroup::"
+            checked=$((checked + 1))
+            case $rc in
+              0) echo "$file: passed" ;;
+              1) echo "::error file=$file::bloodwitness found a schedule that breaks this scenario and reproduces on stock SQLite"; failed=1 ;;
+              *) echo "::error file=$file::bloodwitness could not check this scenario (exit $rc)"; failed=1 ;;
+            esac
+          done
+        done <<< "$SCENARIOS"
+        if [ "$checked" -eq 0 ] && [ "$failed" -eq 0 ]; then
+          echo "::error::no scenarios given"
+          failed=1
+        fi
+        exit "$failed"

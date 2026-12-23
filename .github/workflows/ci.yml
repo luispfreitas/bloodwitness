@@ -1,14 +1,12 @@
 name: ci
 
-# Example CI workflow for bloodwitness.
-# Local-only project: this workflow only runs checks; it never publishes or pushes anything.
-# The Blood setup action is documented in anomalyco/blood docs/releasing.md as
-# `anomalyco/blood/.github/actions/setup-blood@v<version>`, but it was NOT exercised when
-# this example was written. Adjust it if the action or runner image changes.
-# ubuntu-latest ships Clang 16+, which Blood needs for native builds.
+# Runs every gate from AGENTS.md on a clean runner, then the reusable action in action.yml.
+# It only checks; it never publishes or pushes anything. docs/VERIFICATION.md section 10
+# says which parts have run and where.
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -17,27 +15,27 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned on purpose: ubuntu-latest moves between releases. Blood needs Clang 16 or later
+    # to build; ubuntu-24.04 has 18, ubuntu-22.04 at most 15. A bloodwitness binary built on
+    # glibc 2.38 or later (24.04 has 2.39) also does not start on 22.04 (2.35).
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Blood 0.0.19
-        # Reads `toolchain: "0.0.19"` from package.blood and puts `blood` on PATH.
-        # To make the version explicit: with: version: "0.0.19"
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
-
-      - name: Set up Python 3
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Install Blood
+        # Installs the version pinned by `toolchain:` in package.blood.
+        uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
 
       - name: Show tool versions
         run: |
           blood --version
-          python3 --version
-          python3 -c 'import sqlite3; print("stock sqlite", sqlite3.sqlite_version)'
+          clang --version | head -n 1
+          python3 -c 'import sqlite3, sys; print("Python", sys.version.split()[0], "with SQLite", sqlite3.sqlite_version)'
+
+      - name: Fetch locked packages
+        # Required on a fresh clone: without it the other blood commands refuse to run.
+        run: blood pkg fetch
 
       - name: Blood check
         run: blood check
@@ -51,46 +49,57 @@ jobs:
       - name: Blood release build
         run: blood build --release
 
-      - name: Host Python tests (stock sqlite3)
-        # Runs tests/host/run_host_tests.py (all tests/host/test_*.py); needs ./bloodwitness.
+      - name: Host tests on stock sqlite3
         run: python3 tests/host/run_host_tests.py
 
+      - name: Demo script
+        run: bash scripts/demo.sh
+
       - name: Example checks
-        # Verifies expected exit codes, the canonical replay token, and JSON fields.
         run: |
-          set -euo pipefail
+          expect() { # expect <exit code> <command...>
+            local want=$1 got=0; shift
+            "$@" || got=$?
+            [ "$got" -eq "$want" ] || { echo "::error::exit $got, expected $want: $*"; exit 1; }
+          }
+          expect 1 ./bloodwitness check examples/booking.toml
+          expect 1 python3 repro.py
+          expect 0 ./bloodwitness check examples/booking_fixed.toml
+          expect 1 ./bloodwitness replay examples/booking.toml bw1:4:0.0,1.0,0.1,1.1
 
-          # booking.toml: verified finding (exit 1) and a repro that fails on stock sqlite3.
-          set +e
-          ./bloodwitness check examples/booking.toml
-          booking_rc=$?
-          python3 repro.py
-          repro_rc=$?
-          set -e
-          test "$booking_rc" -eq 1
-          test "$repro_rc" -eq 1
-
-          # booking_fixed.toml: clean (exit 0).
-          ./bloodwitness check examples/booking_fixed.toml
-
-          # JSON output is one valid object with the expected finding.
-          set +e
-          ./bloodwitness check examples/booking.toml --json > /tmp/bloodwitness.json
-          json_rc=$?
-          set -e
-          test "$json_rc" -eq 1
-          python3 - <<'PY'
-          import json
-          with open("/tmp/bloodwitness.json", "r", encoding="utf-8") as f:
-              d = json.load(f)
-          assert d["status"] == "finding", d.get("status")
+          ./bloodwitness check examples/booking.toml --json > "$RUNNER_TEMP/check.json" || true
+          python3 - "$RUNNER_TEMP/check.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert d["status"] == "finding", d["status"]
           assert d["finding"]["invariant_id"] == "no_double_booking"
           assert d["replay_token"] == "bw1:4:0.0,1.0,0.1,1.1"
           PY
 
-          # replay: exact token reproduces on stock SQLite (exit 1).
-          set +e
-          ./bloodwitness replay examples/booking.toml bw1:4:0.0,1.0,0.1,1.1
-          replay_rc=$?
-          set -e
-          test "$replay_rc" -eq 1
+  action:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Clean scenarios pass
+        uses: ./
+        with:
+          scenarios: |
+            examples/*_fixed.toml
+            examples/stale_snapshot.toml
+
+      - name: A buggy scenario fails
+        id: buggy
+        continue-on-error: true
+        uses: ./
+        with:
+          scenarios: examples/booking.toml
+
+      - name: Check the failure and its repro
+        env:
+          OUTCOME: ${{ steps.buggy.outcome }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "::error::expected the action to fail, got $OUTCOME"; exit 1; }
+          rc=0; python3 "$RUNNER_TEMP/bloodwitness-repros/examples_booking.py" || rc=$?
+          [ "$rc" -eq 1 ] || { echo "::error::repro exited $rc, expected 1"; exit 1; }
