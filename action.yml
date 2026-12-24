@@ -18,8 +18,10 @@ runs:
     - name: Install Blood
       uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
       with:
-        # Read the toolchain pin from this action's package.blood, not from the caller's.
-        working-directory: ${{ github.action_path }}
+        # Pin explicitly instead of passing github.action_path as working-directory:
+        # setup-blood passes working-directory to hashFiles(), which fails on `/.` or
+        # paths outside the caller's workspace. Keep this in sync with package.blood.
+        version: "0.0.19"
 
     - name: Build bloodwitness
       shell: bash
