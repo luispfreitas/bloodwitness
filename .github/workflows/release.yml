@@ -2,7 +2,7 @@ name: release
 
 # Builds, tests, packages, and (for v* tags) attaches the Linux x86-64 release
 # tarball to a GitHub Release. Manual workflow_dispatch runs upload the tarball
-# as a workflow artifact only. Not yet run on GitHub-hosted runners.
+# as a workflow artifact only.
 
 on:
   push:

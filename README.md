@@ -149,6 +149,21 @@ result: CLEAN - no invariant violation in all 6 interleavings (complete within t
 
 ## Build and install
 
+### Download (Linux x86-64)
+
+```sh
+base=https://github.com/luispfreitas/bloodwitness/releases/download/v0.1.0
+curl -fsSLO "$base/bloodwitness-v0.1.0-linux-x86_64.tar.gz"
+curl -fsSLO "$base/SHA256SUMS.txt"
+sha256sum -c SHA256SUMS.txt
+tar -xzf bloodwitness-v0.1.0-linux-x86_64.tar.gz
+./bloodwitness-v0.1.0-linux-x86_64/bloodwitness --version
+```
+
+It needs glibc 2.38 or newer (Ubuntu 24.04 works, 22.04 does not), a CPU with AVX2 and BMI2 (x86-64-v3), and `python3` for stock verification. The archive also holds `SKILL.md`; the example scenarios are only in this repository. All versions are on the [releases page](https://github.com/luispfreitas/bloodwitness/releases).
+
+### Build from source
+
 Requires **Blood 0.0.19** (pre-alpha, pinned by `toolchain: "0.0.19"` in `package.blood`) and **Clang 16+** for native builds (`$BLOOD_CC` overrides the compiler). Blood provides prebuilt toolchains for macOS 15+ arm64 and Linux x86-64-v3, and Linux arm64 where an archive exists (programs built there need Armv8.2 with dot product unless `BLOOD_CPU=generic`). Windows support in Blood 0.x is experimental and is not covered by these build instructions. See Blood's install docs for current platform floors.
 
 Install Blood 0.0.19 (download and inspect the installer before running it):
@@ -173,7 +188,7 @@ blood lint
 blood test
 ```
 
-`blood build --release` writes `./bloodwitness` in the repository root (ignored by git; pass `-o PATH` to put it elsewhere). `blood pkg fetch` downloads the packages pinned in `package.lock` (`toml`, `bsqlite`) into the local `.blood/` store, which is gitignored and can be large. On Linux, the binary runs only where glibc is recent enough: one built on Ubuntu 24.04 needs glibc 2.38 and does not start on Ubuntu 22.04. The built `bloodwitness` binary makes **no network calls** (its only subprocess is the local Python interpreter used for stock verification). - There is no published release yet: build from source. A tag-triggered workflow exists at [`.github/workflows/release.yml`](.github/workflows/release.yml) for future `v*` releases (not yet run on GitHub-hosted runners).
+`blood build --release` writes `./bloodwitness` in the repository root (ignored by git; pass `-o PATH` to put it elsewhere). `blood pkg fetch` downloads the packages pinned in `package.lock` (`toml`, `bsqlite`) into the local `.blood/` store, which is gitignored and can be large. On Linux, the binary runs only where glibc is recent enough: one built on Ubuntu 24.04 needs glibc 2.38 and does not start on Ubuntu 22.04. The built `bloodwitness` binary makes **no network calls** (its only subprocess is the local Python interpreter used for stock verification). Pushing a `v*` tag builds and publishes a release with [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ## Quickstart
 
