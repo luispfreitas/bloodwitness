@@ -188,7 +188,7 @@ blood lint
 blood test
 ```
 
-`blood build --release` writes `./bloodwitness` in the repository root (ignored by git; pass `-o PATH` to put it elsewhere). `blood pkg fetch` downloads the packages pinned in `package.lock` (`toml`, `bsqlite`) into the local `.blood/` store, which is gitignored and can be large. On Linux, the binary runs only where glibc is recent enough: one built on Ubuntu 24.04 needs glibc 2.38 and does not start on Ubuntu 22.04. The built `bloodwitness` binary makes **no network calls** (its only subprocess is the local Python interpreter used for stock verification). Pushing a `v*` tag builds and publishes a release with [`.github/workflows/release.yml`](.github/workflows/release.yml).
+`blood build --release` writes `./bloodwitness` in the repository root (ignored by git; pass `-o PATH` to put it elsewhere). `blood pkg fetch` downloads the packages pinned in `package.lock` (`toml`, `bsqlite`) into the local `.blood/` store, which is gitignored and can be large. On Linux, the binary runs only where glibc is recent enough: one built on Ubuntu 24.04 needs glibc 2.38 and does not start on Ubuntu 22.04. The built `bloodwitness` binary makes **no network calls** (its only subprocess is the local Python interpreter used for stock verification). Pushing a `v*` tag builds and publishes a release with [`.github/workflows/release.yml`](.github/workflows/release.yml); `v0.*` versions are marked as pre-releases.
 
 ## Quickstart
 
