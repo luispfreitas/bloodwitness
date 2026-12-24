@@ -7,6 +7,8 @@
 # Generated reproducers
 /repro.py
 repro-*.py
+# Local trial scenarios, logs, and report drafts
+/trials/
 # Python host test caches
 __pycache__/
 *.pyc
