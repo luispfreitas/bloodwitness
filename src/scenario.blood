@@ -440,7 +440,7 @@ priv fn param_value(val: toml.Value, what: str) -> model.ParamValue fails { mode
         return model.ParamValue.Str { v: s.clone() }
     }
     fail .Message {
-        msg: "scenario: $what must be an integer, string, or null (found ${type_name(val)})"
+        msg: "scenario: $what must be an integer or string (found ${type_name(val)})"
     }
 }
 
@@ -729,7 +729,12 @@ priv fn parse_invariant(item: toml.Value, idx: u64, existing_ids: Vec<str>) -> m
     if sql.trim().is_empty() {
         fail .Message { msg: "scenario: $ictx: sql must not be empty" }
     }
-    let _ph: u64 = validate_sql(sql, ictx)?
+    let ph: u64 = validate_sql(sql, ictx)?
+    if ph > 0u64 {
+        fail .Message {
+            msg: "scenario: $ictx: sql must not contain '?' placeholders (invariants take no parameters)"
+        }
+    }
     if !sql_is_row_query(sql) {
         fail .Message {
             msg: "scenario: $ictx: sql must be a row-returning statement (SELECT, WITH, or VALUES)"

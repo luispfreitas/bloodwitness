@@ -2,7 +2,7 @@ namespace bloodwitness
 
 pub const VERSION: str = "bloodwitness 0.1.0"
 
-priv const HELP: str = "bloodwitness 0.1.0 - bounded SQLite WAL concurrency witness\n\nUsage:\n  bloodwitness check <scenario.toml> [--json] [--max-schedules N] [--repro PATH] [--python EXE]\n  bloodwitness replay <scenario.toml> <token> [--json] [--repro PATH] [--python EXE]\n  bloodwitness init [<trace.txt|trace.json>] [--schema PATH] [--data PATH] [-o PATH] [--name NAME]\n  bloodwitness --help | -h | --version | -V\n\nCommands:\n  check    Run the serial oracle, explore bounded two-connection interleavings,\n           shrink a failing schedule, and verify the emitted Python reproducer\n           on stock sqlite3 before reporting a finding.\n  replay   Evaluate a bw1 replay token against the scenario and verify its\n           reproducer on stock sqlite3.\n  init     Write a scenario TOML template from a schema file, a captured SQL trace\n           (text or JSON), or both. Replace its TODO parts before running check.\n\nFlags:\n  --json             Emit a single JSON object on stdout (check and replay only).\n  --max-schedules N  Override scenario max_schedules (positive integer, capped at 100000).\n  --repro PATH       Repro output path (default: repro.py).\n  --python EXE       Python 3 executable for stock verification\n                     (default: $$BLOODWITNESS_PYTHON if set, else python3).\n  --schema PATH      SQL file that init embeds as the scenario schema; with it the trace\n                     is optional. From a database: sqlite3 app.db '.schema --nosys'\n  --data PATH        SQL file that init embeds as the seed data.\n  -o, --output PATH  Write init output to PATH instead of stdout.\n  --name NAME        Scenario name for init (default: derived from the trace or\n                     schema filename).\n  --                 End flag parsing; remaining arguments are positional.\n  -h, --help         Show this help.\n  -V, --version      Print version.\n\nExit codes:\n  0  clean (no finding in explored bounded schedules) or init success\n  1  verified finding (check) or reproduced replay token\n  2  usage error, scenario/IO/runtime error, serial-oracle scenario bug,\n     or a candidate that did not reproduce on stock SQLite\n\nDocs: README.md\n"
+priv const HELP: str = "bloodwitness 0.1.0 - bounded SQLite WAL concurrency witness\n\nUsage:\n  bloodwitness check <scenario.toml> [--json] [--max-schedules N] [--repro PATH] [--python EXE]\n  bloodwitness replay <scenario.toml> <token> [--json] [--repro PATH] [--python EXE]\n  bloodwitness init [<trace.txt|trace.json>] [--schema PATH] [--data PATH] [-o PATH] [--name NAME]\n  bloodwitness --help | -h | --version | -V\n\nCommands:\n  check    Run the serial oracle, explore bounded two-connection interleavings,\n           shrink a failing schedule, and verify the emitted Python reproducer\n           on stock sqlite3 before reporting a finding.\n  replay   Evaluate a bw1 replay token against the scenario and verify its\n           reproducer on stock sqlite3.\n  init     Write a scenario TOML template from a schema file, a captured SQL trace\n           (text or JSON), or both. Replace its TODO parts before running check.\n\nFlags:\n  --json             Emit a single JSON object on stdout (check and replay only).\n  --max-schedules N  Override scenario max_schedules (positive integer, capped at 100000).\n  --repro PATH       Repro output path (default: repro.py).\n  --python EXE       Python 3 executable for stock verification\n                     (default: $$BLOODWITNESS_PYTHON if set, else python3).\n  --schema PATH      SQL file that init embeds as the scenario schema; with it the trace\n                     is optional. From a database: sqlite3 app.db '.schema --nosys'\n  --data PATH        SQL file that init embeds as the seed data (requires a trace or --schema).\n  -o, --output PATH  Write init output to PATH instead of stdout.\n  --name NAME        Scenario name for init (default: derived from the trace or\n                     schema filename).\n  --                 End flag parsing; remaining arguments are positional.\n  -h, --help         Show this help.\n  -V, --version      Print version.\n\nExit codes:\n  0  clean (no finding in explored bounded schedules) or init success\n  1  verified finding (check) or reproduced replay token\n  2  usage error, scenario/IO/runtime error, serial-oracle scenario bug,\n     or a candidate that did not reproduce on stock SQLite\n\nDocs: README.md\n"
 
 priv struct CmdError {
     kind: str,
@@ -436,7 +436,7 @@ priv fn check_core(opts: CheckOpts) -> u8 needs { std.sys.Fs, std.sys.Process, s
     }
     let f: model.Finding = if r.finding is .Some(x) { x.clone() } else { return 2u8 }
     let ids: Vec<str> = collect_ids(f.violations, f.invariant_id)
-    let source: str = repro.emit_python(s, f.plan, ids)
+    let source: str = repro.emit_python(s, executed_actions(f.plan, f.trace), ids)
     ensure_dir(".blood")?
     let probe: str = ".blood/verify.py"
     let stock_res: repro.StockResult = try {
@@ -633,7 +633,9 @@ priv fn init_core(opts: InitOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
     let trace: Option<str> = read_optional(opts.trace_path)?
     let schema: Option<str> = read_optional(opts.schema_path)?
     let data: Option<str> = read_optional(opts.data_path)?
-    let has_sql: bool = schema.is_some() || data.is_some()
+    let has_schema: bool = schema.is_some()
+    let has_data: bool = data.is_some()
+    let has_sql: bool = has_schema || has_data
     let name: str = if opts.name is .Some(n) {
         n.clone()
     } else if opts.trace_path is .Some(p) {
@@ -653,7 +655,8 @@ priv fn init_core(opts: InitOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
     }
     // The file is written either way: the SQL in it is what the user has to edit.
     if has_sql && load_problem(rendered) is .Some(msg) {
-        let _ = write_stderr("bloodwitness: warning: check cannot load this schema and data yet: $msg")
+        let what: str = if has_schema && has_data { "schema and data" } else if has_schema { "schema" } else { "data" }
+        let _ = write_stderr("bloodwitness: warning: check cannot load this $what yet: $msg")
     }
     0u8
 }

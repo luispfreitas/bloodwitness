@@ -421,7 +421,9 @@ priv fn push_instance(mut out: str, iname: str, tname: str, active: bool) {
 priv fn push_connection(mut out: str, input: Input) {
     let fk: Option<bool> = .None
     if input.schema is .Some(text) { fk = scenario.foreign_keys_setting(text) }
-    if fk is .None && input.data is .Some(text) { fk = scenario.foreign_keys_setting(text) }
+    if input.data is .Some(text) {
+        if scenario.foreign_keys_setting(text) is .Some(data_fk) { fk = .Some(data_fk) }
+    }
     out.push("[connection]\n")
     if fk.is_some() {
         out.push("# From PRAGMA foreign_keys in the SQL file. Check it against what the app sets on its connections.\n")

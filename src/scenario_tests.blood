@@ -843,6 +843,22 @@ weight = 2
 "#), "unknown key 'weight'")
 }
 
+test "invariant SQL rejects ? placeholders" {
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT count(*) FROM t WHERE x = ?"
+expected = 0
+"#), "'?' placeholders")
+    assert rejects(invariant_fixture(r#"id = "i"
+sql = "SELECT count(*) FROM t WHERE x = ? AND y = ?"
+kind = "empty"
+"#), "'?' placeholders")
+    // A question mark inside a string literal is not a placeholder.
+    assert accepts(invariant_fixture(r#"id = "i"
+sql = "SELECT '?'"
+expected = "?"
+"#))
+}
+
 // ---------------------------------------------------------------------------
 // Instances and limits
 // ---------------------------------------------------------------------------
@@ -969,7 +985,7 @@ params = [PARAM]
 name = "B"
 template = "tx"
 "#.replace("PARAM", bad_val), txt_one_invariant())
-        assert rejects(src, "must be an integer, string, or null")
+        assert rejects(src, "must be an integer or string")
         assert rejects(src, needle)
     }
 }

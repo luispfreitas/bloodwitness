@@ -281,6 +281,31 @@ test "clean, bounded clean and serial bug reports are distinct" {
     assert serial_json.contains("\"finding\":null")
 }
 
+test "serial bug text never claims complete coverage" {
+    let s: model.Scenario = sample_scenario()
+    let serial: model.CheckReport = model.empty_check_report("booking")
+    serial.schedules_explored = 0u64
+    serial.schedules_total = 2u64
+    serial.max_schedules = 1000u64
+    serial.depth = 4u64
+    serial.max_depth = 16u64
+    serial.single_instance_tested = 2u64
+    serial.serial_orders_tested = 2u64
+    serial.serial_failures = [
+        model.SerialFailure {
+            order: "serial:T1",
+            violations: [sample_violation()],
+        },
+    ]
+    let text: str = render_check_text(s, "examples/booking.toml", serial, "serial_bug", "repro.py", stock_info(false))
+    assert text.contains("bounded schedule exploration: explored 0 of 2 interleavings")
+    assert text.contains("coverage: not explored (serial oracle failure)")
+    assert text.contains("shrink: not run (serial oracle failure)")
+    assert !text.contains("COMPLETE")
+    assert !text.contains("all 2 interleavings evaluated")
+    assert !text.contains("result: CLEAN")
+}
+
 test "unverified candidate is clearly not a finding and repro is not written" {
     let s: model.Scenario = sample_scenario()
     let r: model.CheckReport = finding_report()
@@ -372,6 +397,49 @@ test "replay reports cover reproduced, not reproduced and unverified" {
     assert un_json.contains("\"stock_verified\":false")
     assert un_json.contains("\"output\":null")
     assert un_json.contains("\"repro\":{\"path\":\"repro.py\",\"stock_verified\":false")
+}
+
+test "replay text omits unexecuted plan actions after lock-wait" {
+    let s: model.Scenario = sample_scenario()
+    let plan: Vec<model.Action> = [
+        model.Action { conn: 0u64, step: 0u64 },
+        model.Action { conn: 1u64, step: 0u64 },
+        model.Action { conn: 0u64, step: 1u64 },
+        model.Action { conn: 1u64, step: 1u64 },
+    ]
+    let trace: Vec<model.TraceEvent> = [
+        model.TraceEvent {
+            conn: 0u64,
+            step: 0u64,
+            step_id: "check",
+            sql: "SELECT count(*) FROM t",
+            status: "ok",
+            value: "0",
+        },
+        model.TraceEvent {
+            conn: 1u64,
+            step: 0u64,
+            step_id: "check",
+            sql: "SELECT count(*) FROM t",
+            status: "lock_wait",
+            value: "",
+        },
+    ]
+    let outcome: model.EvalOutcome = model.EvalOutcome.LockWait {
+        conn: 1u64,
+        step: 0u64,
+        trace,
+    }
+    let eval: EvalSummary = summarize_outcome(move outcome)
+    let text: str = render_replay_text(s, "examples/booking.toml", "bw1:4:0.0,1.0,0.1,1.1", plan, eval, "not_reproduced", "repro.py", no_stock_info())
+    assert text.contains("plan: 4 action(s)")
+    assert text.contains("1. [T1] check (conn 0, step 0, status=ok, value=0)")
+    assert text.contains("2. [T2] check (conn 1, step 0, status=lock_wait, value=)")
+    assert !text.contains("3. [")
+    assert !text.contains("4. [")
+    assert !text.contains("step 1, status=ok")
+    assert !text.contains("INSERT INTO t VALUES (?)")
+    assert !text.contains("status=ok, value=changes=1")
 }
 
 priv fn no_stock_info() -> StockInfo {

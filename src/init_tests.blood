@@ -362,6 +362,20 @@ test "PRAGMA foreign_keys in a SQL file sets the connection setting" {
     assert !scenario.parse(from_sql("-- PRAGMA foreign_keys = ON\n$table", .None)?)?.connection.foreign_keys
 }
 
+test "data PRAGMA foreign_keys overrides schema because data runs after schema" {
+    let data: str = "INSERT INTO t VALUES (1);"
+    let on_schema: str = "PRAGMA foreign_keys = ON;\nCREATE TABLE t (id INTEGER PRIMARY KEY);"
+    let off_schema: str = "PRAGMA foreign_keys = OFF;\nCREATE TABLE t (id INTEGER PRIMARY KEY);"
+    let on_data: str = "PRAGMA foreign_keys = ON;\n$data"
+    let off_data: str = "PRAGMA foreign_keys = OFF;\n$data"
+    // Data sets it: data wins, in both directions.
+    assert !scenario.parse(from_sql(on_schema, .Some(off_data.clone()))?)?.connection.foreign_keys
+    assert scenario.parse(from_sql(off_schema, .Some(on_data.clone()))?)?.connection.foreign_keys
+    // Data does not set it: schema still applies.
+    assert scenario.parse(from_sql(on_schema, .Some(data.clone()))?)?.connection.foreign_keys
+    assert !scenario.parse(from_sql(off_schema, .Some(data.clone()))?)?.connection.foreign_keys
+}
+
 test "placeholders in a trace become visible TODO params" {
     let text: str = render_scenario("T1: SELECT used FROM c WHERE code = ?\nT1: UPDATE c SET used = ?, by = ? WHERE code = '?'", "p")?
     let s: model.Scenario = scenario.parse(text)?

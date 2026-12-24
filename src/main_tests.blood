@@ -129,3 +129,108 @@ test "init reports a schema the engine cannot load" {
     assert msg.contains("DEFAULT (expression)")
     assert msg.contains("[SQL: CREATE TABLE b(")
 }
+
+priv fn json_string_field(text: str, key: str) -> str {
+    let needle: str = "\"$key\":\""
+    match std.text.find_sub_in(text, 0u64, text.len(), needle) {
+        .None => "",
+        .Some(at) => {
+            let start: u64 = at + needle.len()
+            let end: u64 = start
+            while end < text.len() && text.byte(end) != '"' { end += 1u64 }
+            if end <= start || end >= text.len() {
+                ""
+            } else {
+                text[start..end].clone()
+            }
+        },
+    }
+}
+
+test "check and replay emit only executed actions for a skipped guarded step" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let scenario_text: str = r#"version = 1
+name = "guarded_skip"
+
+schema = """
+CREATE TABLE items (who TEXT NOT NULL);
+"""
+
+[[templates]]
+name = "t1"
+steps = [
+  { id = "read", sql = "SELECT count(*) FROM items", save = "n" },
+  { id = "insert", sql = "INSERT INTO items(who) VALUES ('T1')" },
+  { id = "cleanup", sql = "DELETE FROM items WHERE who = 'T1'", when = { var = "n", op = "ne", value = 0 } },
+]
+
+[[templates]]
+name = "t2"
+steps = [
+  { id = "read", sql = "SELECT count(*) FROM items", save = "n" },
+  { id = "insert", sql = "INSERT INTO items(who) VALUES ('T2')", when = { var = "n", op = "eq", value = 0 } },
+]
+
+[[instances]]
+name = "T1"
+template = "t1"
+
+[[instances]]
+name = "T2"
+template = "t2"
+
+[[invariants]]
+id = "count_is_one"
+sql = "SELECT count(*) FROM items"
+expected = 1
+
+[limits]
+max_schedules = 1000
+max_depth = 16
+"#
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bw-main")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let scenario_path: str = std.r#test.TempDir.join(td, "scenario.toml")?
+        let check_repro: str = std.r#test.TempDir.join(td, "check_repro.py")?
+        let replay_repro: str = std.r#test.TempDir.join(td, "replay_repro.py")?
+        std.sys.write_text(scenario_path, scenario_text)?
+        let code: u8 = try {
+            check_core(CheckOpts {
+                scenario_path: scenario_path.clone(),
+                json: true,
+                max_schedules: Option.None,
+                repro_path: check_repro.clone(),
+                python_exe: "python3",
+            })?
+        } catch {
+            CmdError { .. } => 255u8,
+        }
+        assert code == 1u8
+        let check_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert check_out.contains("\"status\":\"finding\"")
+        assert check_out.contains("\"stock_verified\":true")
+        let source: str = std.sys.Fs.read_text(check_repro)?
+        assert source.contains("INSERT INTO items(who) VALUES ('T1')")
+        assert !source.contains("DELETE FROM items")
+        let token: str = json_string_field(check_out, "replay_token")
+        assert token.starts_with("bw1:")
+        std.sys.Stdio.Capture.clear_stdout()
+        let replay_code: u8 = try {
+            replay_core(ReplayOpts {
+                scenario_path: scenario_path.clone(),
+                token: token.clone(),
+                json: true,
+                repro_path: replay_repro.clone(),
+                python_exe: "python3",
+            })?
+        } catch {
+            CmdError { .. } => 255u8,
+        }
+        assert replay_code == 1u8
+        let replay_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert replay_out.contains("\"reproduced\":true")
+        assert replay_out.contains("\"stock_verified\":true")
+        let replay_source: str = std.sys.Fs.read_text(replay_repro)?
+        assert replay_source == source
+    }
+}

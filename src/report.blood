@@ -552,7 +552,13 @@ pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, sta
     } else {
         0u64
     }
-    if r.bounded {
+    if status == "serial_bug" || r.schedules_explored == 0u64 {
+        if status == "serial_bug" {
+            out.push("coverage: not explored (serial oracle failure)\n")
+        } else {
+            out.push("coverage: not explored (no schedules evaluated)\n")
+        }
+    } else if r.bounded {
         out.push("coverage: BOUNDED - stopped at max_schedules=${r.max_schedules}; ${remaining} of ${r.schedules_total} interleavings were not enumerated. Not exhaustive.\n")
     } else {
         out.push("coverage: COMPLETE within this two-instance model - all ${r.schedules_total} interleavings evaluated (exhaustive within this model only, not a general proof).\n")
@@ -560,6 +566,8 @@ pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, sta
     out.push("activity: ran to completion=${r.completed_schedules}, lock-waits folded=${r.lock_waits}, stale snapshots=${r.stale_snapshots}, tx failures=${r.tx_failures}, failing schedules=${r.failing_schedules}\n")
     if r.finding is .Some(f) {
         out.push("shrink: ${f.initial_actions} -> ${f.final_actions} action(s), replays=${f.shrink_replays}; minimal plan: ${f.plan.len()} step(s)\n")
+    } else if status == "serial_bug" {
+        out.push("shrink: not run (serial oracle failure)\n")
     } else {
         out.push("shrink: not run (no failing schedule)\n")
     }
@@ -648,7 +656,7 @@ pub fn render_check_text(s: model.Scenario, path: str, r: model.CheckReport, sta
     } else if status == "bounded_clean" {
         out.push("result: CLEAN (BOUNDED) - no invariant violation in the ${r.schedules_explored} of ${r.schedules_total} interleavings explored; coverage is incomplete (exit 0)\n")
     } else if status == "clean" {
-        out.push("result: CLEAN - no invariant violation in all ${r.schedules_total} interleavings (complete within this model) (exit 0)\n")
+        out.push("result: CLEAN - no invariant violation in all ${r.schedules_total} interleavings (complete within this model; exit 0)\n")
     } else {
         out.push("result: ${status}\n")
     }
@@ -710,7 +718,9 @@ pub fn render_replay_text(s: model.Scenario, path: str, token: str, plan: Vec<mo
     out.push("scenario: ${s.name} (${path})\n")
     out.push("replay token: ${token}\n")
     out.push("plan: ${plan.len()} action(s)\n")
-    let schedule: Vec<JsonScheduleStep> = json_schedule(s, plan, eval.trace)
+    // Render only the events that actually executed; plan actions after an abort or
+    // lock-wait must not be shown as status=ok.
+    let schedule: Vec<JsonScheduleStep> = json_trace(s, eval.trace)
     for i in 0..schedule.len() {
         out.push("  ${i + 1}. [${schedule[i].instance}] ${schedule[i].step_id} (conn ${schedule[i].conn}, step ${schedule[i].step}, status=${schedule[i].status}, value=${schedule[i].value})\n")
         out.push("     SQL: ${schedule[i].sql}\n")
