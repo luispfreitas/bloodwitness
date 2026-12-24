@@ -226,7 +226,7 @@ jobs:
           path: ${{ runner.temp }}/bloodwitness-repros
 ```
 
-Transactions that abort on a stale snapshot do not fail the job unless the scenario sets `on_stale_snapshot = "fail"`. It has been run locally with `act`, not yet on GitHub's runners; see [docs/VERIFICATION.md](docs/VERIFICATION.md) §10.
+Transactions that abort on a stale snapshot do not fail the job unless the scenario sets `on_stale_snapshot = "fail"`. It has been run locally with `act` and on GitHub's runners, but not yet from another repository; see [docs/VERIFICATION.md](docs/VERIFICATION.md) §10.
 
 ## CLI reference
 
@@ -470,8 +470,8 @@ This records the 30-day plan and its current status — what is done and what re
 
 - **Days 1–5 — v0.1 vertical slice (done).** Scenario format, bsqlite two-connection engine, folded lock-wait/stale-snapshot handling, serial oracle, bounded exploration, greedy shrink, replay token, stock-verified `repro.py`, `init`, CLI/JSON, Blood + host tests, realistic scenarios, docs. Remaining polish: broaden adversarial edge-case tests beyond the initial suite and tighten diagnostics found by external trials.
 - **Days 6–12 — credibility and external schema trials (round 1 done).** Done: the schemas of six open-source SQLite apps were loaded (results in [docs/BSQLITE-NOTES.md](docs/BSQLITE-NOTES.md) §11; the kill/park rule was not met), stale-snapshot policies, `foreign_keys` per connection, saved values as step params, differential tests against stock SQLite, and real-instance transaction trials on Vaultwarden 1.38.0/testing ([docs/VERIFICATION.md](docs/VERIFICATION.md) §9). Remaining: earlier SQL-only trials stay out of tracked docs pending upstream review.
-- **Days 13–18 — agent loop and GitHub Action (done, except the first remote run).** Done: cold-start trials of the agent skill and the fixes they led to ([docs/VERIFICATION.md](docs/VERIFICATION.md) §10); a tested CI workflow and a reusable action, run locally with `act`; `init --schema`/`--data`; two more invariant templates. Remaining: the first remote GitHub-hosted CI run is pending publication.
-- **Days 19–30 — demo and external validation (done).** Done: the 90-second demo session script ([scripts/demo_session.sh](scripts/demo_session.sh)) and local recordings (kept out of git); the Round 2 external validation of five open-source SQLite applications, all five live-reproduced (anonymized pending upstream disclosure) with stock-reproducible findings plus clean `BEGIN IMMEDIATE` controls, recorded in [docs/VERIFICATION.md](docs/VERIFICATION.md) §11. Remaining: the first remote GitHub-hosted CI run is pending publication. No launch/announcement work is included here.
+- **Days 13–18 — agent loop and GitHub Action (done).** Done: cold-start trials of the agent skill and the fixes they led to ([docs/VERIFICATION.md](docs/VERIFICATION.md) §10); a tested CI workflow and a reusable action, run locally with `act` and on GitHub's runners; `init --schema`/`--data`; two more invariant templates.
+- **Days 19–30 — demo and external validation (done).** Done: the 90-second demo session script ([scripts/demo_session.sh](scripts/demo_session.sh)) and local recordings (kept out of git); the Round 2 external validation of five open-source SQLite applications, all five live-reproduced (anonymized pending upstream disclosure) with stock-reproducible findings plus clean `BEGIN IMMEDIATE` controls, recorded in [docs/VERIFICATION.md](docs/VERIFICATION.md) §11. No launch/announcement work is included here.
 
 ## Testing
 
