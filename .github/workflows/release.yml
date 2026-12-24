@@ -73,4 +73,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/* --generate-notes
+          flags=(--generate-notes)
+          case "$TAG" in
+            v0.*) flags+=(--prerelease) ;; # everything before 1.0 is a pre-release
+          esac
+          gh release create "$TAG" dist/* "${flags[@]}"
