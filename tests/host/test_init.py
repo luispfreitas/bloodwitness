@@ -119,6 +119,17 @@ class InitTests(unittest.TestCase):
         self.assertEqual(proc.stderr, "")
         self.assertIn("FINDING (verified on stock SQLite)", proc.stdout)
 
+    def test_output_long_alias_matches_short(self):
+        self.write("schema.sql", SCHEMA)
+        short = self.run_bw("init", "--schema", "schema.sql", "-o", "short.toml")
+        long = self.run_bw("init", "--schema", "schema.sql", "--output", "long.toml")
+        self.assertEqual((short.stdout, short.stderr), ("", ""))
+        self.assertEqual((long.stdout, long.stderr), ("", ""))
+        self.assertEqual(
+            (self.dir / "long.toml").read_text(encoding="utf-8"),
+            (self.dir / "short.toml").read_text(encoding="utf-8"),
+        )
+
     def test_name_defaults_to_the_trace_then_the_schema(self):
         self.write("App-Schema.sql", SCHEMA)
         self.write("my_trace.txt", "T1: SELECT 1\n")
@@ -143,7 +154,7 @@ class InitTests(unittest.TestCase):
     def test_schema_that_does_not_load_is_written_with_a_warning(self):
         self.write("schema.sql", SCHEMA + "CREATE TABLE late (id INTEGER PRIMARY KEY, at TEXT DEFAULT (datetime('now')));\n")
         proc = self.run_bw("init", "--schema", "schema.sql", "-o", "s.toml")
-        self.assertIn("warning: check cannot load this schema and data yet", proc.stderr)
+        self.assertIn("warning: check cannot load this schema yet", proc.stderr)
         self.assertIn("[SQL: CREATE TABLE late (", proc.stderr)
         self.assertIn("DEFAULT (datetime('now'))", (self.dir / "s.toml").read_text(encoding="utf-8"))
         proc = self.run_bw("check", "s.toml", code=2)

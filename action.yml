@@ -42,7 +42,13 @@ runs:
         repros="$RUNNER_TEMP/bloodwitness-repros"
         mkdir -p "$repros"
         failed=0 checked=0
+        # Note: each check writes its stock-verification probe to .blood/verify.py relative
+        # to the current working directory (the workspace); repros go to "$repros" below.
         while read -r pattern; do
+          pattern=${pattern%$'\r'}
+          # Trim surrounding whitespace, tolerating CRLF inputs from workflow files.
+          pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+          pattern="${pattern%"${pattern##*[![:space:]]}"}"
           [ -n "$pattern" ] || continue
           files=($pattern)
           if [ "${#files[@]}" -eq 0 ]; then

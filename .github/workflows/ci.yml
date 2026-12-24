@@ -1,6 +1,7 @@
 name: ci
 
-# Runs every gate from AGENTS.md on a clean runner, then the reusable action in action.yml.
+# Runs the standard gates from AGENTS.md on a clean runner, then the reusable action in
+# action.yml. The optional slow stock-timeout check (BLOODWITNESS_RUN_SLOW=1) is not run here.
 # It only checks; it never publishes or pushes anything. docs/VERIFICATION.md section 10
 # says which parts have run and where.
 
@@ -36,6 +37,10 @@ jobs:
       - name: Fetch locked packages
         # Required on a fresh clone: without it the other blood commands refuse to run.
         run: blood pkg fetch
+
+      - name: Shell script syntax
+        # Catch syntax errors in every helper script, not only the one the demo runs.
+        run: bash -n scripts/*.sh
 
       - name: Blood check
         run: blood check

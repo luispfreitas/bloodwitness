@@ -14,9 +14,9 @@ else
   BIN="$ROOT/bloodwitness"
   if [ ! -x "$BIN" ]; then
     if command -v blood >/dev/null 2>&1; then
-      echo "Building bloodwitness (blood build bloodwitness.main -o ./bloodwitness)..."
+      echo "Building bloodwitness (blood build --release -o ./bloodwitness)..."
       blood pkg fetch # a fresh clone does not build without it
-      blood build bloodwitness.main -o "$BIN"
+      blood build --release -o "$BIN"
     else
       echo "error: $BIN not found and blood is not on PATH; build the binary or set BLOODWITNESS_BIN" >&2
       exit 2

@@ -24,6 +24,21 @@ ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples"
 FIXTURES = ROOT / "scripts" / "fixtures"
 
+# The documented set in README.md; keep in sync when adding or removing an example.
+EXPECTED_EXAMPLES = {
+    "booking.toml",
+    "booking_fixed.toml",
+    "job_queue.toml",
+    "job_queue_fixed.toml",
+    "ledger.toml",
+    "ledger_fixed.toml",
+    "lost_update.toml",
+    "lost_update_fixed.toml",
+    "oversell.toml",
+    "oversell_fixed.toml",
+    "stale_snapshot.toml",
+}
+
 
 def find_binary() -> Path:
     override = os.environ.get("BLOODWITNESS_BIN")
@@ -134,6 +149,10 @@ class ExamplesHostTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.binary = find_binary()
+
+    def test_examples_directory_matches_documented_set(self):
+        actual = {p.name for p in EXAMPLES.glob("*.toml")}
+        self.assertEqual(actual, EXPECTED_EXAMPLES)
 
     def check_json(
         self,
@@ -273,6 +292,83 @@ class ExamplesHostTest(unittest.TestCase):
             self.assertEqual(expl.get("max_schedules"), 2)
             self.assertTrue(expl.get("bounded"))
             self.assertFalse(repro.exists())
+
+    # --- regression: skipped guarded action --------------------------------
+
+    def test_skipped_guarded_action_repro_and_replay(self):
+        scenario_text = '''\
+version = 1
+name = "guarded_skip"
+
+schema = """
+CREATE TABLE items (who TEXT NOT NULL);
+"""
+
+[[templates]]
+name = "t1"
+steps = [
+  { id = "read", sql = "SELECT count(*) FROM items", save = "n" },
+  { id = "insert", sql = "INSERT INTO items(who) VALUES ('T1')" },
+  { id = "cleanup", sql = "DELETE FROM items WHERE who = 'T1'", when = { var = "n", op = "ne", value = 0 } },
+]
+
+[[templates]]
+name = "t2"
+steps = [
+  { id = "read", sql = "SELECT count(*) FROM items", save = "n" },
+  { id = "insert", sql = "INSERT INTO items(who) VALUES ('T2')", when = { var = "n", op = "eq", value = 0 } },
+]
+
+[[instances]]
+name = "T1"
+template = "t1"
+
+[[instances]]
+name = "T2"
+template = "t2"
+
+[[invariants]]
+id = "count_is_one"
+sql = "SELECT count(*) FROM items"
+expected = 1
+
+[limits]
+max_schedules = 1000
+max_depth = 16
+'''
+        with tempfile.TemporaryDirectory(prefix="bw-guarded-") as td:
+            scenario = Path(td) / "scenario.toml"
+            scenario.write_text(scenario_text, encoding="utf-8")
+            repro = Path(td) / "repro.py"
+            proc = self.check_json(str(scenario), repro=repro)
+            self.assertEqual(
+                proc.returncode,
+                1,
+                msg=f"stdout={proc.stdout!r} stderr={proc.stderr!r}",
+            )
+            data = parse_json_stdout(self, proc)
+            self.assertEqual(data.get("status"), "finding", msg=data)
+            self.assertEqual(get_finding(data).get("invariant_id"), "count_is_one")
+            repro_obj = get_repro_obj(data)
+            self.assertIsInstance(repro_obj, dict, msg=data)
+            self.assertIs(
+                repro_obj.get("stock_verified"),
+                True,
+                msg=f"expected repro.stock_verified true, got {data!r}",
+            )
+            token = get_replay_token(data)
+            self.assertIsInstance(token, str, msg=data)
+            replay = run_cmd(
+                [str(self.binary), "replay", str(scenario), token, "--json"],
+                cwd=Path(td),
+            )
+            self.assertEqual(
+                replay.returncode,
+                1,
+                msg=f"stdout={replay.stdout!r} stderr={replay.stderr!r}",
+            )
+            replay_data = parse_json_stdout(self, replay)
+            self.assertIs(replay_data.get("reproduced"), True, msg=replay_data)
 
     # --- new buggy examples -----------------------------------------------
 
