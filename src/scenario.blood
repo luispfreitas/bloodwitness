@@ -244,6 +244,46 @@ priv fn sql_is_row_query(sql: str) -> bool {
     kw_eq(kw, "SELECT") || kw_eq(kw, "WITH") || kw_eq(kw, "VALUES")
 }
 
+/// True when `sql` is an INSERT, UPDATE, DELETE, or REPLACE with a top-level RETURNING clause.
+pub fn is_returning_dml(sql: str) -> bool {
+    let kw: str = sql_keyword(sql)
+    if !(kw_eq(kw, "INSERT") || kw_eq(kw, "UPDATE") || kw_eq(kw, "DELETE") || kw_eq(kw, "REPLACE")) {
+        return false
+    }
+    let b: [u8] = sql
+    let n: u64 = b.len
+    let i: u64 = skip_sql_ws_comments(sql, 0u64)
+    let depth: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\'' || c == '"' || c == '`' {
+            i = skip_quoted(b, i, c)
+        } else if c == '[' {
+            i = skip_bracket_ident(b, i)
+        } else if c == '(' {
+            depth += 1u64
+            i += 1u64
+        } else if c == ')' {
+            if depth > 0u64 { depth -= 1u64 }
+            i += 1u64
+        } else if is_ident_start(c) {
+            let start: u64 = i
+            while i < n && is_ident_byte(b[i]) { i += 1u64 }
+            if depth == 0u64 && kw_eq(sql[start..i].clone(), "RETURNING") {
+                return true
+            }
+        } else {
+            i += 1u64
+        }
+        i = skip_sql_ws_comments(sql, i)
+    }
+    false
+}
+
+priv fn sql_allows_save(sql: str) -> bool {
+    sql_is_row_query(sql) || is_returning_dml(sql)
+}
+
 /// Validate that SQL is a single non-empty statement, allowing a trailing semicolon
 /// and ignoring semicolons/placeholders inside strings, quoted identifiers, and comments.
 /// Returns the number of positional `?` placeholders; numbered and named ones are rejected.
@@ -644,9 +684,9 @@ priv fn parse_step(item: toml.Value, tname: str, idx: u64, saved: Vec<str>) -> (
         if sv.trim().is_empty() {
             fail .Message { msg: "scenario: $step_ctx: save must not be empty" }
         }
-        if !sql_is_row_query(sql) {
+        if !sql_allows_save(sql) {
             fail .Message {
-                msg: "scenario: $step_ctx: save is only valid on row-returning steps (SELECT, WITH, or VALUES)"
+                msg: "scenario: $step_ctx: save is only valid on row-returning steps (SELECT, WITH, VALUES, or INSERT/UPDATE/DELETE ... RETURNING)"
             }
         }
         save_opt = .Some(sv)

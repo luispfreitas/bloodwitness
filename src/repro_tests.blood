@@ -282,7 +282,7 @@ test "booking double-book repro emits deterministic Python and stock-verifies" {
         for line in src.lines() {
             if line.starts_with("import ") {
                 let rest: str = line[7u64..line.len()].clone()
-                if rest != "os" && rest != "sqlite3" && rest != "sys" && rest != "tempfile" {
+                if rest != "os" && rest != "sqlite3" && rest != "sys" && rest != "tempfile" && rest != "time" {
                     imports_ok = false
                 }
             }

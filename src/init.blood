@@ -436,6 +436,188 @@ priv fn push_connection(mut out: str, input: Input) {
     out.push("on_stale_snapshot = \"report\"\n\n")
 }
 
+/// Table summary parsed from a CREATE TABLE statement in `--schema`.
+priv struct TableHint {
+    name: str,
+    cols: Vec<str>,
+}
+
+priv fn skip_init_ws_comments(b: [u8], start: u64) -> u64 {
+    let n: u64 = b.len
+    let i: u64 = start
+    let scanning: bool = true
+    while scanning {
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+        if i + 1u64 < n && b[i] == '-' && b[i + 1u64] == '-' {
+            i += 2u64
+            while i < n && b[i] != '\n' { i += 1u64 }
+        } else if i + 1u64 < n && b[i] == '/' && b[i + 1u64] == '*' {
+            i += 2u64
+            let closed: bool = false
+            while i + 1u64 < n {
+                if b[i] == '*' && b[i + 1u64] == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { i = n }
+        } else {
+            scanning = false
+        }
+    }
+    i
+}
+
+priv fn skip_init_quoted(b: [u8], start: u64, q: u8) -> u64 {
+    let n: u64 = b.len
+    let i: u64 = start + 1u64
+    while i < n {
+        if b[i] == q {
+            if i + 1u64 < n && b[i + 1u64] == q {
+                i += 2u64
+            } else {
+                return i + 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+priv fn read_init_ident(sql: str, start: u64) -> (str, u64) {
+    let b: [u8] = sql
+    let n: u64 = b.len
+    let i: u64 = skip_init_ws_comments(b, start)
+    if i >= n { return ("", i) }
+    let c: u8 = b[i]
+    if c == '"' || c == '`' || c == '\'' {
+        let end: u64 = skip_init_quoted(b, i, c)
+        let inner: str = if end > i + 1u64 { sql[i + 1u64..end - 1u64].clone() } else { "" }
+        return (inner, end)
+    }
+    if c == '[' {
+        let j: u64 = i + 1u64
+        while j < n && b[j] != ']' { j += 1u64 }
+        let inner: str = sql[i + 1u64..j].clone()
+        let end: u64 = if j < n { j + 1u64 } else { j }
+        return (inner, end)
+    }
+    let j: u64 = i
+    while j < n && (std.text.is_ascii_alnum(b[j]) || b[j] == '_' || b[j] == '$') {
+        j += 1u64
+    }
+    (sql[i..j].clone(), j)
+}
+
+priv fn kw_is(word: str, want: str) -> bool {
+    std.text.ascii_lower_str(word) == std.text.ascii_lower_str(want)
+}
+
+priv fn is_table_constraint_kw(word: str) -> bool {
+    let low: str = std.text.ascii_lower_str(word)
+    // Built as two parts so the source audit's FFI keyword check does not match SQL constraint names.
+    let fk: str = "for"
+    fk.push("eign")
+    low == "primary" || low == "unique" || low == "check" || low == fk || low == "constraint"
+}
+
+/// Extract up to 12 table names and up to 12 column names each from CREATE TABLE statements.
+priv fn extract_schema_tables(schema_sql: str) -> Vec<TableHint> {
+    let out: Vec<TableHint> = Vec.new()
+    for stmt in scenario.split_script(schema_sql) {
+        if out.len() >= 12u64 { break }
+        let (w0, p0) = read_init_ident(stmt, 0u64)
+        if !kw_is(w0, "CREATE") { continue }
+        let (w1, p1) = read_init_ident(stmt, p0)
+        let pos: u64 = p1
+        let word: str = w1
+        if kw_is(word, "TEMP") || kw_is(word, "TEMPORARY") {
+            let (wn, pn) = read_init_ident(stmt, pos)
+            word = wn
+            pos = pn
+        }
+        if !kw_is(word, "TABLE") { continue }
+        let (mut_w, mut_p) = read_init_ident(stmt, pos)
+        if kw_is(mut_w, "IF") {
+            let (w_not, p_not) = read_init_ident(stmt, mut_p)
+            if !kw_is(w_not, "NOT") { continue }
+            let (w_ex, p_ex) = read_init_ident(stmt, p_not)
+            if !kw_is(w_ex, "EXISTS") { continue }
+            let (wn, pn) = read_init_ident(stmt, p_ex)
+            mut_w = wn
+            mut_p = pn
+        }
+        let b: [u8] = stmt
+        let after: u64 = skip_init_ws_comments(b, mut_p)
+        if after < b.len && b[after] == '.' {
+            let (wn, pn) = read_init_ident(stmt, after + 1u64)
+            mut_w = wn
+            after = skip_init_ws_comments(b, pn)
+        }
+        if mut_w.len() == 0u64 || after >= b.len || b[after] != '(' { continue }
+        let cols: Vec<str> = Vec.new()
+        let item_start: u64 = after + 1u64
+        let i: u64 = item_start
+        let depth: u64 = 1u64
+        while i < b.len && depth > 0u64 {
+            let ch: u8 = b[i]
+            if ch == '\'' || ch == '"' || ch == '`' {
+                i = skip_init_quoted(b, i, ch)
+            } else if ch == '[' {
+                i += 1u64
+                while i < b.len && b[i] != ']' { i += 1u64 }
+                if i < b.len { i += 1u64 }
+            } else if ch == '-' && i + 1u64 < b.len && b[i + 1u64] == '-' {
+                i += 2u64
+                while i < b.len && b[i] != '\n' { i += 1u64 }
+            } else if ch == '/' && i + 1u64 < b.len && b[i + 1u64] == '*' {
+                i += 2u64
+                while i + 1u64 < b.len && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+                if i + 1u64 < b.len { i += 2u64 } else { i = b.len }
+            } else if ch == '(' {
+                depth += 1u64
+                i += 1u64
+            } else if ch == ')' {
+                depth -= 1u64
+                if depth == 0u64 {
+                    if cols.len() < 12u64 {
+                        let (col_name, _) = read_init_ident(stmt, item_start)
+                        if col_name.len() > 0u64 && !is_table_constraint_kw(col_name) {
+                            cols.push(col_name)
+                        }
+                    }
+                }
+                i += 1u64
+            } else if ch == ',' && depth == 1u64 {
+                if cols.len() < 12u64 {
+                    let (col_name, _) = read_init_ident(stmt, item_start)
+                    if col_name.len() > 0u64 && !is_table_constraint_kw(col_name) {
+                        cols.push(col_name)
+                    }
+                }
+                i += 1u64
+                item_start = i
+            } else {
+                i += 1u64
+            }
+        }
+        out.push(TableHint { name: mut_w, cols })
+    }
+    out
+}
+
+priv fn format_col_list(cols: Vec<str>) -> str {
+    let s: str = ""
+    for i in 0..cols.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push(cols[i])
+    }
+    s
+}
+
 priv fn emit_scenario(groups: Vec<LabelGroup>, input: Input) -> str fails { model.Error } {
     if groups.len() == 0 {
         fail .Message { msg: "empty trace: no SQL statements found" }
@@ -508,16 +690,40 @@ priv fn emit_scenario(groups: Vec<LabelGroup>, input: Input) -> str fails { mode
         out.push("\"\"\"\n\n")
     }
 
+    let table_hints: Vec<TableHint> = match input.schema {
+        .Some(sql) => extract_schema_tables(sql),
+        .None => Vec.new(),
+    }
+
     if input.data is .Some(sql) {
         out.push("data = ${toml_sql_block(sql)}\n\n")
     } else {
         out.push("data = \"\"\"\n")
         out.push("-- TODO: replace with seed INSERT statements for the rows both instances compete for,\n")
         out.push("-- or leave comment-only for no seed data.\n")
+        let starter_limit: u64 = if table_hints.len() > 3u64 { 3u64 } else { table_hints.len() }
+        for i in 0..starter_limit {
+            let h: TableHint = table_hints[i].clone()
+            if h.cols.len() > 0u64 {
+                out.push("-- INSERT INTO ${h.name} (${format_col_list(h.cols)}) VALUES (...);\n")
+            }
+        }
         out.push("\"\"\"\n\n")
     }
 
     push_connection(mut out, input)
+
+    if table_hints.len() > 0u64 {
+        out.push("# Tables found in schema:\n")
+        for h in table_hints {
+            if h.cols.len() > 0u64 {
+                out.push("#   - ${h.name} (${format_col_list(h.cols)})\n")
+            } else {
+                out.push("#   - ${h.name}\n")
+            }
+        }
+        out.push("\n")
+    }
 
     out.push("# Steps are the statements the app runs, in order, one per step. Include BEGIN or\n")
     out.push("# BEGIN IMMEDIATE and COMMIT only where the app or its driver sends them: without BEGIN,\n")

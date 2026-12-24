@@ -23,6 +23,7 @@ from __future__ import annotations
 import itertools
 import sqlite3
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -236,6 +237,18 @@ def execute_schedule(
                     if exc.sqlite_errorcode == 517:  # SQLITE_BUSY_SNAPSHOT
                         return EvalResult("stale_snapshot", detail=str(exc))
                     if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        if conns[conn_idx].in_transaction:
+                            # Distinguish a non-waiting read-upgrade abort from a lock wait.
+                            conns[conn_idx].execute("PRAGMA busy_timeout=15")
+                            t0 = time.monotonic()
+                            try:
+                                conns[conn_idx].execute(sql, params)
+                            except sqlite3.OperationalError:
+                                dt = time.monotonic() - t0
+                                if dt < 0.010:
+                                    return EvalResult("stale_snapshot", detail=str(exc))
+                            finally:
+                                conns[conn_idx].execute("PRAGMA busy_timeout=0")
                         return EvalResult("lock_wait", detail=str(exc))
                     raise
                 except sqlite3.Error as exc:
@@ -455,6 +468,9 @@ class StockReproTest(unittest.TestCase):
         stats = enumerate_stock(scenario)
         self.assertEqual(stats["total"], 70)
         self.assertEqual(stats["failing"], 0)
+        self.assertEqual(stats["stale_snapshots"], 60)
+        self.assertEqual(stats["lock_waits"], 0)
+        self.assertEqual(stats["completed"], 10)
 
 
 if __name__ == "__main__":

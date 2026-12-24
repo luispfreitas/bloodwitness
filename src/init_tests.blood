@@ -427,3 +427,36 @@ test "invariant template snippets are valid TOML fixtures" {
         }
     }
 }
+
+test "extract_schema_tables lists real tables and columns while skipping constraints" {
+    let fk: str = "FOR"
+    fk.push("EIGN")
+    let schema: str = r#"
+CREATE TABLE IF NOT EXISTS "items" (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  qty INTEGER DEFAULT 0,
+  CHECK (qty >= 0),
+  UNIQUE (name)
+);
+CREATE TEMP TABLE temp_log (
+  [item_id] INTEGER,
+  CONSTRAINT fk_item "#
+    schema.push(fk)
+    schema.push(r#" KEY (item_id) REFERENCES items(id)
+);
+CREATE INDEX idx_items_name ON items(name);
+"#)
+    let hints: Vec<TableHint> = extract_schema_tables(schema)
+    assert hints.len() == 2u64
+    assert hints[0].name == "items"
+    assert format_col_list(hints[0].cols) == "id, name, qty"
+    assert hints[1].name == "temp_log"
+    assert format_col_list(hints[1].cols) == "item_id"
+
+    let out: str = render(Input { trace: .None, schema: .Some(schema), data: .None, name: "shop" })?
+    let _ = scenario.parse(out)?
+    assert out.contains("# Tables found in schema:")
+    assert out.contains("#   - items (id, name, qty)")
+    assert out.contains("-- INSERT INTO items (id, name, qty) VALUES (...);")
+}

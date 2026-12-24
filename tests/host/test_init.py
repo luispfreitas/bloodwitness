@@ -100,6 +100,14 @@ class InitTests(unittest.TestCase):
         self.assertEqual(doc["schema"].strip(), SCHEMA.strip())
         self.assertEqual(doc["data"].strip(), DATA.strip())
         self.assertEqual(doc["connection"], {"foreign_keys": False, "on_stale_snapshot": "report"})
+        self.assertIn("# Tables found in schema:", text)
+        self.assertIn("#   - coupons (code, max_uses, used)", text)
+        self.assertIn("#   - redemptions (id, code)", text)
+
+        # Without --data, starter INSERT comments mention the parsed tables.
+        alone = self.run_bw("init", "--schema", "schema.sql").stdout
+        self.assertIn("-- INSERT INTO coupons (code, max_uses, used) VALUES (...);", alone)
+        self.assertIn("-- INSERT INTO redemptions (id, code) VALUES (...);", alone)
 
         # Unedited, it runs, but says that it checked nothing. Stdout stays pure JSON.
         proc = self.run_bw("check", "redeem.toml", "--json")

@@ -441,11 +441,9 @@ max_depth = 16
             expl = data["exploration"]
             self.assertEqual(expl.get("schedules_total"), 70)
             self.assertEqual(expl.get("depth"), 8)
-            self.assertGreaterEqual(
-                expl.get("stale_snapshots", 0),
-                1,
-                msg=f"expected stale snapshots to be observed: {expl!r}",
-            )
+            self.assertEqual(expl.get("stale_snapshots"), 60, msg=expl)
+            self.assertEqual(expl.get("lock_waits"), 0, msg=expl)
+            self.assertEqual(expl.get("completed_schedules"), 10, msg=expl)
 
         # The exact split between lock waits and stale aborts is compared with
         # stock SQLite in test_differential.py.
@@ -453,10 +451,113 @@ max_depth = 16
             scenario,
             total=70,
             depth=8,
-            lock_waits=None,
+            lock_waits=0,
             extra_assert=assert_stale,
             status="stale_aborts",
         )
+
+    def test_read_upgrade_against_empty_begin_immediate_aborts_and_reproduces(self):
+        scenario_text = '''\
+version = 1
+name = "read_upgrade_empty_writer"
+schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);"
+data = "INSERT INTO t VALUES (1, 0);"
+
+[connection]
+on_stale_snapshot = "fail"
+
+[[templates]]
+name = "reader_writer"
+steps = [
+  { id = "begin", sql = "BEGIN DEFERRED" },
+  { id = "read", sql = "SELECT v FROM t WHERE id = 1" },
+  { id = "write", sql = "UPDATE t SET v = 1 WHERE id = 1" },
+  { id = "commit", sql = "COMMIT" },
+]
+
+[[templates]]
+name = "empty_immediate"
+steps = [
+  { id = "begin", sql = "BEGIN IMMEDIATE" },
+  { id = "commit", sql = "COMMIT" },
+]
+
+[[instances]]
+name = "R"
+template = "reader_writer"
+
+[[instances]]
+name = "W"
+template = "empty_immediate"
+
+[[invariants]]
+id = "ok"
+sql = "SELECT 0"
+expected = 0
+'''
+        with tempfile.TemporaryDirectory(prefix="bw-upgrade-") as td:
+            scenario = Path(td) / "scenario.toml"
+            scenario.write_text(scenario_text, encoding="utf-8")
+            repro = Path(td) / "repro.py"
+            proc = self.check_json(str(scenario), repro=repro)
+            data = parse_json_stdout(self, proc)
+            self.assertEqual((data["status"], proc.returncode), ("finding", 1), msg=data)
+            self.assertEqual(data["finding"]["invariant_id"], "sqlite_busy_snapshot")
+            self.assertGreaterEqual(data["exploration"]["stale_snapshots"], 1)
+            # Only W's BEGIN IMMEDIATE while R already holds the write lock is a lock wait (2 orders).
+            self.assertEqual(data["exploration"]["lock_waits"], 2)
+            assert_stock_verified(self, data)
+            run_repro_python(self, repro, "sqlite_busy_snapshot")
+
+    def test_returning_save_repro_and_replay(self):
+        scenario_text = '''\
+version = 1
+name = "returning_save"
+schema = """
+CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL);
+CREATE TABLE log (job_id INTEGER NOT NULL, note TEXT NOT NULL);
+"""
+
+[[templates]]
+name = "create_and_log"
+steps = [
+  { id = "ins", sql = "INSERT INTO jobs(owner) VALUES (?) RETURNING id", params = [{ param = 0 }], save = "jid" },
+  { id = "check", sql = "SELECT count(*) FROM log", save = "n" },
+  { id = "log", sql = "INSERT INTO log(job_id, note) VALUES (?, ?)", params = [{ var = "jid" }, { param = 0 }], when = { var = "n", op = "eq", value = 0 } },
+]
+
+[[instances]]
+name = "T1"
+template = "create_and_log"
+params = ["alice"]
+
+[[instances]]
+name = "T2"
+template = "create_and_log"
+params = ["bob"]
+
+[[invariants]]
+id = "single_log"
+sql = "SELECT count(*) FROM log"
+expected = 1
+'''
+        with tempfile.TemporaryDirectory(prefix="bw-returning-") as td:
+            scenario = Path(td) / "scenario.toml"
+            scenario.write_text(scenario_text, encoding="utf-8")
+            repro = Path(td) / "repro.py"
+            proc = self.check_json(str(scenario), repro=repro)
+            data = parse_json_stdout(self, proc)
+            self.assertEqual((data["status"], proc.returncode), ("finding", 1), msg=data)
+            self.assertEqual(data["finding"]["invariant_id"], "single_log")
+            assert_stock_verified(self, data)
+            run_repro_python(self, repro, "single_log")
+            token = get_replay_token(data)
+            replay = run_cmd(
+                [str(self.binary), "replay", str(scenario), token, "--json", "--repro", str(Path(td) / "replayed.py")],
+                cwd=Path(td),
+            )
+            self.assertEqual(replay.returncode, 1, msg=replay.stdout)
+            self.assertTrue(json.loads(replay.stdout)["reproduced"])
 
     def test_stale_snapshot_policies(self):
         text = (ROOT / "examples/stale_snapshot.toml").read_text(encoding="utf-8")

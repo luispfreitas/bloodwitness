@@ -567,7 +567,7 @@ test "save only allowed on row-returning steps" {
     assert accepts(step_fixture(r#"{ sql = "VALUES (1)", save = "x" }"#))
 
     assert rejects(step_fixture(r#"{ sql = "INSERT INTO t VALUES (1)", save = "x" }"#), "save is only valid on row-returning")
-    assert rejects(step_fixture(r#"{ sql = "INSERT INTO t VALUES (1) RETURNING id", save = "x" }"#), "save is only valid on row-returning")
+    assert accepts(step_fixture(r#"{ sql = "INSERT INTO t VALUES (1) RETURNING id", save = "x" }"#))
     assert rejects(step_fixture(r#"{ sql = "UPDATE t SET x = 1", save = "x" }"#), "save is only valid on row-returning")
     assert rejects(step_fixture(r#"{ sql = "DELETE FROM t", save = "x" }"#), "save is only valid on row-returning")
     assert rejects(step_fixture(r#"{ sql = "BEGIN IMMEDIATE", save = "x" }"#), "save is only valid on row-returning")
@@ -1233,4 +1233,16 @@ test "split_script separates statements but not triggers, literals, or comments"
     assert parts[1].ends_with("DELETE FROM a;\nEND")
     assert parts[2].starts_with("INSERT INTO a")
     assert split_script(" -- nothing\n").len() == 0
+}
+
+test "save is accepted on RETURNING DML and rejected on lookalikes and invariants" {
+    assert accepts(step_fixture(r#"{ sql = "INSERT INTO t(v) VALUES (1) RETURNING id", save = "rid" }"#))
+    assert accepts(step_fixture(r#"{ sql = "UPDATE t SET v = 2 WHERE id = 1 returning v", save = "v" }"#))
+    assert accepts(step_fixture(r#"{ sql = "DELETE FROM t WHERE id = 1 RETURNING id", save = "d" }"#))
+    assert accepts(step_fixture(r#"{ sql = "REPLACE INTO t(id, v) VALUES (1, 2) RETURNING id", save = "r" }"#))
+    assert rejects(step_fixture(r#"{ sql = "INSERT INTO t(v) VALUES ('RETURNING')", save = "x" }"#), "RETURNING")
+    assert rejects(step_fixture(r#"{ sql = "INSERT INTO t(v) VALUES (1) -- RETURNING id", save = "x" }"#), "RETURNING")
+    assert rejects(step_fixture(r#"{ sql = "INSERT INTO t(v) SELECT id FROM (SELECT 1 AS id RETURNING)", save = "x" }"#), "RETURNING")
+    assert rejects(step_fixture(r#"{ sql = "INSERT INTO t(v) VALUES (1)", save = "x" }"#), "RETURNING")
+    assert rejects(invariant_fixture("id = \"i\"\nsql = \"INSERT INTO t(v) VALUES (1) RETURNING id\"\nexpected = 1"), "row-returning")
 }

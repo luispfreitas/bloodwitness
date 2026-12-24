@@ -2,7 +2,7 @@ namespace explore
 
 priv const MAX_SCHEDULES_CAP: u64 = 100_000u64
 priv const MAX_TOTAL_STEPS: u64 = 24u64
-priv const STALE_DESCRIPTION: str = "A transaction read, another connection committed, and the transaction's write then failed with SQLITE_BUSY_SNAPSHOT (\"database is locked\"). busy_timeout does not help: start the transaction with BEGIN IMMEDIATE, or roll back and retry it from BEGIN."
+priv const STALE_DESCRIPTION: str = "A transaction read and then tried to write while another connection held the write lock or had already committed, failing immediately with \"database is locked\" (SQLITE_BUSY_SNAPSHOT / read-upgrade SQLITE_BUSY). busy_timeout does not help: start the transaction with BEGIN IMMEDIATE, or roll back and retry it from BEGIN."
 
 /// Resolve the schedule cap: a positive override wins, otherwise the scenario limit;
 /// either way the result is capped at 100000. A zero override or zero limit is rejected.

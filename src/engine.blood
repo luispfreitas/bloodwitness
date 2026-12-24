@@ -405,18 +405,16 @@ priv fn classify_sqlite_error(
     e: bsqlite.Error,
 ) -> StepReport needs { std.sys.Fs } fails { model.Error } {
     if e is .Busy {
-        if world.writer_conn is .Some(wc) && wc != conn {
-            return StepReport {
-                event: make_event(conn, step_idx, step, "lock_wait", "busy"),
-                kind: .LockWait,
-                reason: "",
-            }
-        }
         let in_tx = if conn == 0 { world.c0.in_tx } else { world.c1.in_tx }
         let has_read = if conn == 0 { world.c0.has_read } else { world.c1.has_read }
         let has_write = if conn == 0 { world.c0.has_write } else { world.c1.has_write }
         let write_or_commit = kind is .OtherWrite || kind is .Commit
-        if in_tx && has_read && !has_write && write_or_commit {
+        let holds_write = world.writer_conn == .Some(conn)
+        // A transaction that has already read cannot upgrade to a write lock while another
+        // connection holds the write lock or has committed a change: SQLite fails it at once
+        // without waiting for busy_timeout. Check this before writer_conn so it is not folded
+        // into a lock wait.
+        if in_tx && has_read && !has_write && !holds_write && write_or_commit {
             best_effort_rollback(mut db)
             return StepReport {
                 event: make_event(conn, step_idx, step, "stale_snapshot", "busy"),
@@ -556,11 +554,10 @@ priv fn perform_action(
         }
     }
 
-    if step.save is .Some(save_name) {
-        fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' is only valid on row-returning steps")
-    }
-
     if kind is .Pragma {
+        if step.save is .Some(save_name) {
+            fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' is only valid on row-returning steps (SELECT, WITH, VALUES, or ... RETURNING)")
+        }
         let res: Result<(), bsqlite.Error> = try {
             if ph == 0 {
                 let _ = db.exec(step.sql)?
@@ -580,6 +577,42 @@ priv fn perform_action(
     }
 
     if kind is .OtherWrite {
+        if step.save is .Some(save_name) {
+            if !scenario.is_returning_dml(step.sql) {
+                fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' is only valid on row-returning steps (SELECT, WITH, VALUES, or ... RETURNING)")
+            }
+            let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+                let rs = if ph == 0 {
+                    db.returning(step.sql)?
+                } else {
+                    db.returning_params(step.sql, params.view_of())?
+                }
+                Result.Ok(rs)
+            } catch { e => Result.Err(e) }
+            match res {
+                .Ok(rows) => {
+                    let in_tx = if conn == 0 { world.c0.in_tx } else { world.c1.in_tx }
+                    if in_tx {
+                        if conn == 0 {
+                            world.c0.has_write = true
+                        } else {
+                            world.c1.has_write = true
+                        }
+                        world.writer_conn = .Some(conn)
+                    }
+                    if saved_value(rows) is .Some(value) {
+                        set_saved(mut world, conn, save_name, value)
+                        return StepReport {
+                            event: make_event(conn, step_idx, step, "ok", format_param(value)),
+                            kind: .Ok,
+                            reason: "",
+                        }
+                    }
+                    fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' requires an integer, text, or NULL first cell of the first row")
+                }
+                .Err(e) => return classify_sqlite_error(mut db, mut world, conn, step_idx, inst, step, kind, e)?,
+            }
+        }
         let res: Result<i64, bsqlite.Error> = try {
             let changes = if ph == 0 {
                 let outcome = db.exec(step.sql)?
@@ -608,6 +641,10 @@ priv fn perform_action(
             }
             .Err(e) => return classify_sqlite_error(mut db, mut world, conn, step_idx, inst, step, kind, e)?,
         }
+    }
+
+    if step.save is .Some(save_name) {
+        fail model.err("engine: instance ${inst.name} step ${step.id}: save '$save_name' is only valid on row-returning steps (SELECT, WITH, VALUES, or ... RETURNING)")
     }
 
     // BEGIN / COMMIT / ROLLBACK / savepoint controls.

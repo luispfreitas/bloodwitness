@@ -831,3 +831,73 @@ test "savepoints and PRAGMA inside a transaction are rejected with the rewrite" 
         assert evaluate_plan(s, tpl, [act(0, 0), act(0, 1), act(0, 2)], 0u64)? is .Completed { .. }
     }
 }
+
+test "read-upgrade write while another connection holds BEGIN IMMEDIATE aborts instead of waiting" {
+    provide { std.sys.MemFs } {
+        let s = reader_scenario([
+            step("BEGIN DEFERRED", .None, .None),
+            step("SELECT v FROM t", .None, .None),
+            step("UPDATE t SET v = 9", .None, .None),
+            step("COMMIT", .None, .None),
+        ])
+        s.templates[0].steps = [
+            step("BEGIN IMMEDIATE", .None, .None),
+            step("COMMIT", .None, .None),
+        ]
+        let tpl = create_template(s)?
+        // R reads, then W acquires BEGIN IMMEDIATE (writes nothing), then R tries to upgrade.
+        let abort = evaluate_plan(s, tpl, [act(0, 0), act(0, 1), act(1, 0), act(0, 2), act(1, 1), act(0, 3)], 0u64)?
+        assert abort is .StaleSnapshot { conn: 0u64, step: 2u64, .. }
+        // R has not read yet, so its write waits for W's lock.
+        let wait = evaluate_plan(s, tpl, [act(1, 0), act(0, 0), act(0, 2), act(1, 1), act(0, 3)], 1u64)?
+        assert wait is .LockWait { conn: 0u64, step: 2u64, .. }
+    }
+}
+
+test "RETURNING DML captures saved values including NULL on zero rows" {
+    provide { std.sys.MemFs } {
+        let s = scenario_with_sql(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v INT); CREATE TABLE seen(v INT);",
+            "",
+            "INSERT INTO t(v) VALUES (?) RETURNING id",
+        )
+        s.templates[0].steps = [
+            step("INSERT INTO t(v) VALUES (?) RETURNING id", .Some("rid"), .Some([.Param { index: 0u64 }])),
+            step("UPDATE t SET v = v + 10 WHERE id = ? RETURNING v", .Some("updated"), .Some([.Var { name: "rid" }])),
+            step("DELETE FROM t WHERE id = ? RETURNING v", .Some("deleted"), .Some([.Var { name: "rid" }])),
+            step("INSERT INTO seen VALUES (?)", .None, .Some([.Var { name: "deleted" }])),
+            step("UPDATE t SET v = 0 WHERE id = 999 RETURNING v", .Some("missing"), .None),
+            step("INSERT INTO seen VALUES (?)", .None, .Some([.Var { name: "missing" }])),
+        ]
+        s.instances = [
+            model.Instance { name: "T1", template: "tx", params: [.Int { v: 5i64 }] },
+            model.Instance { name: "T2", template: "tx", params: [.Int { v: 7i64 }] },
+        ]
+        s.invariants = [
+            model.Invariant {
+                id: "seen_val",
+                sql: "SELECT v FROM seen WHERE v = 15",
+                kind: .Scalar { expected: .Int { v: 15i64 } },
+                description: "",
+            },
+            model.Invariant {
+                id: "seen_null",
+                sql: "SELECT count(*) FROM seen WHERE v IS NULL",
+                kind: .Scalar { expected: .Int { v: 1i64 } },
+                description: "",
+            },
+        ]
+        let tpl = create_template(s)?
+        let out = evaluate_plan(s, tpl, [act(0, 0), act(0, 1), act(0, 2), act(0, 3), act(0, 4), act(0, 5)], 0u64)?
+        match out {
+            .Completed { violations, trace } => {
+                assert violations.len() == 0u64
+                assert trace[0].value == "1"
+                assert trace[1].value == "15"
+                assert trace[2].value == "15"
+                assert trace[4].value == "NULL"
+            }
+            _ => assert false,
+        }
+    }
+}

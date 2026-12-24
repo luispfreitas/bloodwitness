@@ -232,6 +232,31 @@ FORMS = [
     ["/* a */ BEGIN -- b", SELECT, "-- c\n" + UPDATE, "COMMIT;"],
     ["PRAGMA user_version", "BEGIN", SELECT, UPDATE, "COMMIT"],
 ]
+PAIR_FORMS = [
+    (
+        [step("BEGIN DEFERRED"), step(SELECT), step(UPDATE), step("COMMIT")],
+        [step("BEGIN IMMEDIATE"), step("COMMIT")],
+    ),
+    (
+        [step("BEGIN"), step("INSERT INTO log VALUES (1) RETURNING rowid", save="rid"), step("UPDATE log SET x = ? WHERE rowid = ?", params=[{"var": "rid"}, {"var": "rid"}]), step("COMMIT")],
+        [step("BEGIN"), step("INSERT INTO log VALUES (2)"), step("COMMIT")],
+    ),
+]
+
+
+def pair_scenario(t0_steps: list[dict], t1_steps: list[dict]) -> dict:
+    return {
+        "version": 1,
+        "name": "pair_form",
+        "schema": SCHEMA,
+        "data": DATA,
+        "templates": [
+            {"name": "t0", "steps": t0_steps},
+            {"name": "t1", "steps": t1_steps},
+        ],
+        "instances": [{"name": "T0", "template": "t0"}, {"name": "T1", "template": "t1"}],
+        "invariants": [{"id": "none", "sql": "SELECT 0", "expected": 0}],
+    }
 
 
 def form_scenario(steps: list[str]) -> dict:
@@ -261,6 +286,10 @@ class DifferentialTest(unittest.TestCase):
         for steps in FORMS:
             with self.subTest(steps=steps):
                 status, _ = compare(str(self.binary), to_toml(form_scenario(steps)))
+                self.assertIn(status, ("clean", "stale_aborts"))
+        for t0_steps, t1_steps in PAIR_FORMS:
+            with self.subTest(pair=(t0_steps, t1_steps)):
+                status, _ = compare(str(self.binary), to_toml(pair_scenario(t0_steps, t1_steps)))
                 self.assertIn(status, ("clean", "stale_aborts"))
 
     def test_random_scenarios_match_stock_sqlite(self):
