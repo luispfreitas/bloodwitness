@@ -456,13 +456,13 @@ Measured on the build host with the release binary from this tree. `bash scripts
 | Platform | Linux x86_64, AMD Ryzen 7 8745HS (16 logical CPUs), Clang 23.1.5 | `uname -sm`; `lscpu`; `clang --version` |
 | Blood toolchain | `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)` | `blood --version` |
 | Stock SQLite (Python) | Python 3.14.10, `sqlite3` 3.54.1 | `python3 -c 'import sqlite3, sys; print(sys.version.split()[0], sqlite3.sqlite_version)'` |
-| Release binary size | 6,293,856 bytes (6.00 MiB) | `ls -l bloodwitness`; `scripts/measure.sh` |
-| Startup (`--version`) | median 0.78 ms wall (three runs: 0.72, 0.78, 0.82 ms) | `scripts/measure.sh`; `time ./bloodwitness --version` |
-| `check examples/booking.toml` | median 34.6 ms wall end-to-end (34.2, 34.6, 35.7 ms) including Python stock verification; median 3.32 ms in-process explorer time (3.01, 3.32, 3.45 ms) | `scripts/measure.sh`; `time ./bloodwitness check examples/booking.toml` |
-| `check examples/booking_fixed.toml` | median 9.4 ms wall (9.4, 9.4, 9.9 ms); median 7.41 ms in-process (7.27, 7.41, 7.92 ms) | `scripts/measure.sh` |
-| Schedules/sec | booking: median 1,805 in-process schedules/sec (1,740–1,991; 173/s wall including stock verification). booking_fixed: median 9,451 in-process schedules/sec (8,834–9,635; 7,431/s wall) | `scripts/measure.sh`; `timing.schedules_per_sec` in `--json` |
+| Release binary size | 6,281,248 bytes (5.99 MiB) | `ls -l bloodwitness`; `scripts/measure.sh` |
+| Startup (`--version`) | median 0.81 ms wall (three runs: 0.63, 0.81, 0.86 ms) | `scripts/measure.sh`; `time ./bloodwitness --version` |
+| `check examples/booking.toml` | median 31.9 ms wall end-to-end (31.2, 31.9, 32.9 ms) including Python stock verification; median 2.78 ms in-process explorer time (2.72, 2.78, 3.30 ms) | `scripts/measure.sh`; `time ./bloodwitness check examples/booking.toml` |
+| `check examples/booking_fixed.toml` | median 9.69 ms wall (7.49, 9.69, 10.2 ms); median 7.68 ms in-process (5.80, 7.68, 8.14 ms) | `scripts/measure.sh` |
+| Schedules/sec | booking: median 2,161 in-process schedules/sec (1,819–2,203; 188/s wall including stock verification). booking_fixed: median 9,114 in-process schedules/sec (8,597–12,074; 7,223/s wall) | `scripts/measure.sh`; `timing.schedules_per_sec` in `--json` |
 
-The shipped buggy booking check runs in about 35 ms end-to-end on this machine (the target was under 5 s), most of which is spawning local Python to verify `repro.py` on stock SQLite. In-process timing varies between runs on this shared machine (observed single-run ranges differ from the medians above). These are measurements on one machine, not general performance guarantees.
+The shipped buggy booking check runs in about 32 ms end-to-end on this machine (the target was under 5 s), most of which is spawning local Python to verify `repro.py` on stock SQLite. In-process timing varies between runs on this shared machine (observed single-run ranges differ from the medians above). These are measurements on one machine, not general performance guarantees.
 
 ## Roadmap: remaining work (30 days)
 
@@ -471,7 +471,7 @@ This is the remaining planned work — not a description of what v0.1 does today
 - **Days 1–5 — v0.1 vertical slice (done).** Scenario format, bsqlite two-connection engine, folded lock-wait/stale-snapshot handling, serial oracle, bounded exploration, greedy shrink, replay token, stock-verified `repro.py`, `init`, CLI/JSON, Blood + host tests, realistic scenarios, docs. Remaining polish: broaden adversarial edge-case tests beyond the initial suite and tighten diagnostics found by external trials.
 - **Days 6–12 — credibility and external schema trials (round 1 done).** Done: the schemas of six open-source SQLite apps were loaded (results in [docs/BSQLITE-NOTES.md](docs/BSQLITE-NOTES.md) §11; the kill/park rule was not met), stale-snapshot policies, `foreign_keys` per connection, saved values as step params, differential tests against stock SQLite, and real-instance transaction trials on Vaultwarden 1.38.0/testing ([docs/VERIFICATION.md](docs/VERIFICATION.md) §9). Remaining: earlier SQL-only trials stay out of tracked docs pending upstream review.
 - **Days 13–18 — agent loop and GitHub Action (done, except the first remote run).** Done: cold-start trials of the agent skill and the fixes they led to ([docs/VERIFICATION.md](docs/VERIFICATION.md) §10); a tested CI workflow and a reusable action, run locally with `act`; `init --schema`/`--data`; two more invariant templates. Remaining: the first run on GitHub's own runners.
-- **Days 19–30 — demo and external validation.** Record the 90-second demo; run 3–5 external schema trials aiming for at least one new stock-reproducible bug or substantive issue; decide whether to continue based on external validation. No launch/announcement work is included here.
+- **Days 19–30 — demo and external validation (done).** Done: the 90-second demo session script ([scripts/demo_session.sh](scripts/demo_session.sh)) and local recordings (kept out of git); the Round 2 external validation of five open-source SQLite applications, all five live-reproduced (anonymized pending upstream disclosure) with stock-reproducible findings plus clean `BEGIN IMMEDIATE` controls, recorded in [docs/VERIFICATION.md](docs/VERIFICATION.md) §11. Remaining: the first remote GitHub-hosted CI run is pending publication. No launch/announcement work is included here.
 
 ## Testing
 
@@ -515,7 +515,7 @@ bloodwitness/
 │   └── *_tests.blood          # Blood tests beside their modules
 ├── examples/                  # booking*, oversell*, ledger*, job_queue*, lost_update*, stale_snapshot.toml
 ├── templates/invariants/      # invariant TOML snippets (no_overlap, non_negative, ...)
-├── scripts/                   # demo.sh, measure.sh, fixtures/trace.{txt,json}
+├── scripts/                   # demo.sh, demo_session.sh, measure.sh, fixtures/trace.{txt,json}
 ├── tests/host/                # Python host tests (run_host_tests.py, test_*.py, probe_*)
 ├── docs/
 │   ├── DESIGN.md              # scenario/engine/CLI/JSON contract

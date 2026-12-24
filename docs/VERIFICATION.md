@@ -796,3 +796,38 @@ Same host as §8 (Python 3.14.10, SQLite 3.54.1):
   1 skipped. With `BLOODWITNESS_RUN_SLOW=1`: 27 passed, 0 failed, 0 skipped.
 - `BLOODWITNESS_FUZZ=2000 python3 tests/host/test_differential.py` → OK.
 - `scripts/demo.sh` and `tests/host/probe_bsqlite_semantics.py` → exit 0.
+
+---
+
+## 11. Days 19–30: MemFs isolation, demo session, and Round 2 external validation (2026-12-23)
+
+### 11.1 Per-evaluation `MemFs` (`src/explore.blood`)
+
+`eval_plan` now wraps each `engine.evaluate_plan` call in its own `provide { std.sys.MemFs }`. `run_id` stays unique across serial, exploration, and shrink, while finished run DB files and descriptor slots no longer accumulate in one shared `MemFs`. `docs/DESIGN.md` §3 was updated, and a Blood test (`"a check leaves no run databases behind to slow down later runs"`) was added.
+
+Gates on this tree (Python 3.14.10, SQLite 3.54.1):
+
+- `blood check` and `blood lint` → exit 0 (pre-existing advice only; no new lints on `explore`)
+- `blood test` → 93 passed, 0 failed
+- `blood build --release` → exit 0; 6,281,248 bytes
+- `python3 tests/host/run_host_tests.py` → 30 unittest tests OK; verifier 26 passed, 0 failed, 1 skipped (`slow_stock_timeout`)
+- `BLOODWITNESS_FUZZ=2000 python3 tests/host/test_differential.py` → 3/3 OK (exit 0)
+- `bash scripts/demo.sh` → exit 0
+
+### 11.2 Demo script and local recordings
+
+`scripts/demo_session.sh` (`bash -n` exit 0, `set -euo pipefail`) stages the typed terminal session running the real release binary and stock `python3 repro.py` (with the final `init` line shown as a hint only). A local recording was inspected in gitignored `trials/demo/`: `demo.cast` (asciicast v2, 128×40, ~80.93 s, 716 output events), `demo.mp4` (H.264, 1066×804, 80.97 s, 365 frames), and `demo.gif` (1066×804, 83.93 s, 365 frames). Recordings stay out of git.
+
+### 11.3 Round 2 external validation (`trials/round2/`, gitignored)
+
+Five open-source SQLite applications were modeled and checked with `./bloodwitness check --json`. Every finding produced a standalone `repro.py` verified on stock SQLite 3.54.1 (exit 1 with matching marker). All 9 scenarios completed with zero errors, zero `unverified`, zero `serial_bug`, and `bounded = false`. Application names, versions, and scenario files stay in the gitignored `trials/` directory pending upstream disclosure.
+
+- **App A** (lost update, autocommit read-modify-write): finding, 70/70 (depth 8, 0 stale, 0 lock waits, 70 completed), shrink 8→8 (8 replays), 29.7 ms, stock repro exit 1. Control (`BEGIN IMMEDIATE`): clean, 924/924 (depth 12, 922 lock waits, 2 completed), 93.2 ms. **Live:** reproduced in 40/40 concurrent 2-client rounds (and 40/40 4-client rounds).
+- **App B** (duplicate ID race, read outside transaction + plain `BEGIN` insert): finding, 70/70 (depth 8, 40 lock waits, 30 completed), shrink 8→8 (8 replays), 12.5 ms, stock repro exit 1. Control (`BEGIN IMMEDIATE`): clean, 70/70 (depth 8, 68 lock waits, 2 completed), 8.0 ms. **Live:** 1-client control 0 duplicates in 20 rounds; 2-client 50/50 duplicate pairs; paced 5-client 17 duplicates across 200 items.
+- **App C** (`BEGIN` stale-snapshot aborts, no data corruption): `stale_aborts`, 12,870/12,870 (depth 16, 972 stale snapshots, 11,880 lock waits, 18 completed), 1,628.1 ms. With `on_stale_snapshot = "fail"`: finding `sqlite_busy_snapshot`, 12,870/12,870, shrink 13→6 (28 replays), 1,626.1 ms, stock repro exit 1. Control (`BEGIN IMMEDIATE`): clean, 12,870/12,870 (depth 16, 12,868 lock waits, 2 completed), 933.3 ms. **Live:** plain `BEGIN` returned `database is locked` under contention (1 client: 0/40; 2 clients: 100/200; 4 clients: 150/200; paced 5 clients: 46/400); with `BEGIN IMMEDIATE`: 0 failures across all four runs.
+- **App D** (JSON setting lost update): finding, 20/20 (depth 6, 20 completed), shrink 6→5 (11 replays), 15.8 ms, stock repro exit 1. **Live:** 180 concurrent rounds (all HTTP 200) → 95 both updates stored, 85 dropped one field. (The scenario uses one synthetic table to record accepted requests.)
+- **App E** (check-then-insert limit race): finding, 20/20 (depth 6, 20 completed), shrink 6→6 (6 replays), 11.9 ms, stock repro exit 1. **Live:** sequential control rejected the second request; 40/40 concurrent rounds accepted both and exceeded the limit of 1.
+
+### 11.4 Continuation note
+
+External validation across both rounds yielded stock-reproducible and live-reproduced bugs (and clean `BEGIN IMMEDIATE` controls) in multiple independent SQLite applications; continuing past v0.1 is supported. Still pending: the first GitHub-hosted CI run.
