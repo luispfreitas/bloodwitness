@@ -47,7 +47,7 @@ Start from the app's schema file (or dump one with `sqlite3 app.db '.schema --no
 bloodwitness init --schema path/to/schema.sql --name redeem -o redeem.toml
 ```
 
-`--data seed.sql` embeds seed rows. `init trace.txt --schema schema.sql` also fills in the steps from a captured trace (one statement per line, labels `T1:` / `T2:`). Then replace every TODO and the placeholder invariant. A filled-in scenario:
+`--data seed.sql` embeds seed rows; it cannot be used alone (a trace or `--schema` is required). `init trace.txt --schema schema.sql` also fills in the steps from a captured trace (one statement per line, labels `T1:` / `T2:`). Then replace every TODO and the placeholder invariant. A filled-in scenario:
 
 ```toml
 version = 1
@@ -160,4 +160,4 @@ Give each scenario its own `--repro` path. The default is `repro.py`, which the 
 
 ## More detail (in a bloodwitness checkout)
 
-`docs/DESIGN.md` §1 (every scenario rule) and §5 (CLI and JSON fields), `docs/BSQLITE-NOTES.md` (SQL subset), `README.md` (limitations), `examples/booking.toml` and `examples/booking_fixed.toml` (a bug and its fix), `templates/invariants/` (commented snippets). In CI, `action.yml` checks scenarios as a GitHub Action.
+`docs/DESIGN.md` §1 (every scenario rule) and §5 (CLI and JSON fields), `docs/BSQLITE-NOTES.md` (SQL subset), `README.md` (limitations), `examples/booking.toml` and `examples/booking_fixed.toml` (a bug and its fix), `templates/invariants/` (`no_overlap.toml`, `non_negative.toml`, `row_count_preserved.toml`, `unique_claim.toml`, `total_matches_rows.toml`, `limit_respected.toml`; commented snippets). In CI, `action.yml` checks scenarios as a GitHub Action.

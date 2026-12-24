@@ -6,7 +6,9 @@
 
 > **EXECUTION STATUS: VERIFIED ON MERGED TREE (2026-12-23) — PASS.**
 >
-> This report describes v0.1 as of `75785ba`. §8 lists what changed since.
+> This report describes v0.1 as of `75785ba`. §§1–7 record the original v0.1 run (with
+> earlier test counts, binary sizes, and worktree references); §§8–11 record subsequent
+> changes and current counts.
 >
 > The integrated tree was merged into this worktree from `main` (`31c8b4d`, with the
 > docs-only README refresh `1e4555d`), the release binary was rebuilt with
@@ -292,7 +294,7 @@ matching `oversell`, `ledger`, `job_queue`/`job-queue`):
 | `oversell*.toml` | Real check-then-decrement/inventory race: two connections can both pass the check; invariant detects oversell (negative stock / sold > stock / double-spend); check exits 1 verified finding after stock Python sqlite3; minimal schedule ≥2; token replay exits 1 same invariant; repro direct stock run exits 1 marker. |
 | `ledger*.toml` | Real lost-update / non-conservation / balance-race invariant over an accounts/ledger table with seeded opening balances; check exits 1 verified finding; invariant id meaningful; stock repro exits 1 marker with matching sqlite version; token replay works. |
 | `job_queue*.toml` | Real double-claim / worker-claim race over a jobs table (e.g. two workers select-and-update pending job); invariant detects duplicate claim or state inconsistency; check exits 1 verified finding; stock repro exits 1; token replay works. |
-| `examples/stale_snapshot.toml` (if merged) | Clean (or bounded_clean) exit 0, no finding, `stale_snapshots >= 1`, no repro written — proves stale snapshot classification is not reported as finding. |
+| `examples/stale_snapshot.toml` (if merged) | Clean (or bounded_clean) exit 0, no finding, `stale_snapshots >= 1`, no repro written — verifies stale snapshot classification is not reported as finding. |
 
 **Observed on merged tree:** `examples/oversell.toml`, `examples/ledger.toml`,
 `examples/job_queue.toml`, and `examples/stale_snapshot.toml` are present and merged.
@@ -439,8 +441,7 @@ was updated after verifying the merged tree on 2026-12-23.
 1. **Template step limit — RESOLVED to 16.** Implementation and merged tests use 16
    (`scenario.templates allow up to 16 steps and reject 17` in `blood test`), AGENTS and the
    DESIGN §1 limits paragraph say at most 16, and the harness rejects 0-step and 17-step
-   templates. Residual doc nit: `docs/DESIGN.md` line 35 example comment still says
-   `1..=12` (not owned by verifier; orchestrator can fix the comment).
+   templates. The `docs/DESIGN.md` example comment now reads `1..=16 steps`.
 2. **TOML `null` representation — STILL UNSPECIFIED / low risk.** Model/README allow
    params/expected to be int, str, or null, but standard TOML has no `null` literal and
    no v0.1 scenario syntax is documented for it. Harness does not test a TOML null literal;
@@ -474,10 +475,10 @@ was updated after verifying the merged tree on 2026-12-23.
    `PRAGMA wal_checkpoint(TRUNCATE)` (stage `checkpoint`) before closing the template writer.
    Harness aligned: `PRAGMA user_version` without save clean; save-on-PRAGMA rejected exit 2;
    `sql_classification_forms_and_save_errors` passed; source spot-check confirmed
-   `src/engine.blood` lines 548–558 call `wal_checkpoint(TRUNCATE)` before close.
+   `src/engine.blood` calls `wal_checkpoint(TRUNCATE)` around line 731 before close.
 8. **`ROLLBACK`/`END` transaction-control tracking — SOURCE-INSPECTED, low residual test gap.**
-   `src/engine.blood` handles `ROLLBACK` (lines 124/327) and clears `writer_conn` on
-   `COMMIT`/`ROLLBACK` (lines 497–516). Harness black-box coverage exercises empty
+   `src/engine.blood` handles `ROLLBACK` around lines 126 and 392 and clears `writer_conn`
+   on `COMMIT`/`ROLLBACK` around lines 628–632. Harness black-box coverage exercises empty
    `BEGIN; COMMIT`, stacked `BEGIN`, `COMMIT` without `BEGIN`, stale snapshot and uncommitted
    tx. A dedicated standalone-`ROLLBACK`/`END` black-box case remains a small residual test
    gap (not a failure).
@@ -560,7 +561,7 @@ with `HOME=/tmp/opencode/blood-spike/home` and Blood on `PATH`.
 | Replay observed | `replay ... bw1:4:0.0,1.0,0.1,1.1 --json`: exit 1, `status="reproduced"`, `reproduced=true`, plan 4 actions, stock verified 3.54.1; tampered/not-reproducing/uncommitted/lock-wait tokens exit 2 with expected statuses |
 | Unverified / stock failures observed | `/bin/false`, fake bad markers, missing python, `/bin/false` env override all produced expected unverified/error exit 2; unverified JSON has `finding=null`, `repro=null`, `replay_token=null`; probe `.blood/verify.py` written, final repro never overwritten; text mode explicit `CANDIDATE VIOLATION (UNVERIFIED - not reported as a finding)` |
 | Realism examples observed | `examples/stale_snapshot.toml` clean exit 0 with `stale_snapshots >= 1`, no finding; `oversell.toml`, `ledger.toml`, `job_queue.toml` each verified finding exit 1, stock repro exit 1 marker `sqlite=3.54.1`, token replay exit 1; `*_fixed.toml` covered by host suite |
-| README honesty/caveat audit | PASS; harness heuristic + manual review of README (Limitations lines 358–370, Not in v0.1 lines 372–386), SKILL.md, CLI help; caveat groups all present; only non-goal/negated mentions of Jepsen/exhaustive/SQLite-faithful (e.g. `No "Jepsen" branding and no unqualified "exhaustive" or "SQLite-faithful" claims.`) |
+| README honesty/caveat audit | PASS; harness heuristic + manual review of README (Limitations lines 418–432, Not in v0.1 lines 434–448), SKILL.md, CLI help; caveat groups all present; only non-goal/negated mentions of Jepsen/exhaustive/SQLite-faithful (e.g. `No "Jepsen" branding and no unqualified "exhaustive" or "SQLite-faithful" claims.`) |
 | Conditional skips | none in full run; default run skips only optional `slow_stock_timeout` (run with env -> PASS). Optional stale/realism/README checks all present and PASS |
 | Product defects found/remaining | Earlier merged-tree run exposed harness fixture/audit issues only; product fixes `31c8b4d` (unverified JSON nulls) and engine SQL-excerpt diagnostics were retested and PASS. **No remaining product bugs found by the harness.** Residual non-blocking contract/test-gap notes: TOML null syntax unspecified, standalone `ROLLBACK`/`END` not black-box tested, explicit rejection of `?NNN`/named params not asserted, extra unknown keys inside `when` not asserted |
 | Harness changes in this verification commit | Accept `run()` returning 1/2/0 + `sys.exit(run())`; split false-guard fixture across two templates (depth 10, 252 schedules); reduce SQL-forms fixture to 6 steps/template (12 total, 924 schedules); correct special-char fixture to real concurrency violation (guard eq 1, invariant expected 2, got=3); explicit non-goals awareness in honesty audit; assert unverified JSON `replay_token=null`, serial_bug `repro`/`replay_token=null`, and unverified text not-a-finding framing |

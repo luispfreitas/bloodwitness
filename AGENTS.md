@@ -46,7 +46,7 @@ Native builds need Clang 16+ (`$BLOOD_CC` overrides the compiler). Blood's prebu
 | `examples/` | Canonical `booking.toml` / `booking_fixed.toml`; `oversell*`, `ledger*`, `job_queue*`, `lost_update*`, `stale_snapshot.toml`. |
 | `templates/invariants/` | Copy-paste invariant TOML snippets (`no_overlap.toml`, `non_negative.toml`, `row_count_preserved.toml`, `unique_claim.toml`, `total_matches_rows.toml`, `limit_respected.toml`). `tests/host/test_init.py` runs each one. |
 | `tests/host/` | Python host tests: stock-`sqlite3` evidence, engine-vs-stock differential tests, bsqlite probes, verification checks. |
-| `scripts/` | Demo script (if present) and sample traces (`scripts/fixtures/trace.txt`, `trace.json`). |
+| `scripts/` | `demo.sh`, `demo_session.sh`, `measure.sh`, and sample traces (`scripts/fixtures/trace.txt`, `trace.json`). |
 | `docs/` | `DESIGN.md` (contract), `BSQLITE-NOTES.md` (bsqlite subset/probe notes), `VERIFICATION.md` (verification report). |
 | `package.blood`, `package.lock` | Package manifest (toolchain pin, `toml` and `bsqlite` deps with caps) and lock. |
 | `skills/bloodwitness/SKILL.md` | Short agent-skill snippet for using the CLI in other projects. |
@@ -107,7 +107,7 @@ Read the `blood` skill or docs that ship with the toolchain before writing Blood
 ## Testing
 
 - **Blood tests:** cover parsing/validation, engine classification (`Completed`, `LockWait`, `StaleSnapshot`, `TxFailed`), serial oracle vs. concurrency findings, bounded caps, shrink, token round-trips, emitted Python, `init`, report/JSON escaping, and CLI argument/exit-code behavior. Keep tests deterministic and reasonably fast. Run focused (`blood test src/<module>.blood`) while editing, and full `blood test` before handing off.
-- **Host tests:** under `tests/host/`, using Python 3.11+ (`tomllib`) and stock `sqlite3`. They prove bundled scenarios reproduce on stock SQLite, check fixed scenarios stay clean (including lock behavior), and exercise generated `repro.py` files. Run `python3 tests/host/run_host_tests.py` after `blood build --release` (`test_examples.py` and `test_differential.py` look for `./bloodwitness` or `BLOODWITNESS_BIN`; `test_stock_repro.py` is standalone), or run an individual file directly. Tests must not need network access.
+- **Host tests:** under `tests/host/`, using Python 3.11+ (`tomllib`) and stock `sqlite3`. They verify bundled scenarios reproduce on stock SQLite, check fixed scenarios stay clean (including lock behavior), and exercise generated `repro.py` files. Run `python3 tests/host/run_host_tests.py` after `blood build --release` (`test_examples.py`, `test_init.py`, `test_differential.py`, and the standalone verifier look for `./bloodwitness` or `BLOODWITNESS_BIN`; `test_stock_repro.py` is standalone), or run an individual file directly. Tests must not need network access.
 - **CI:** `.github/workflows/ci.yml` runs the Blood gates, host tests, demo, example checks, and `action.yml` on `ubuntu-24.04`. `docs/VERIFICATION.md` §10 records how to run it locally with `act` and what has run where.
 
 ## Definition of done
@@ -120,5 +120,5 @@ Read the `blood` skill or docs that ship with the toolchain before writing Blood
 - [ ] New or changed behavior has Blood tests and, where applicable, host tests; `docs/DESIGN.md`, `README.md`, `AGENTS.md`, or the skill are updated if contracts, commands, or claims changed.
 - [ ] Wording review: bounded exploration phrasing only; no proof/exhaustive/fidelity/Jepsen claims; limitations remain honest; measured numbers are real or clearly marked placeholders (never invented).
 - [ ] No network/crypto/TLS/FFI added; scratch DBs use `MemFs`; all linear bsqlite handles are closed.
-- [ ] Host tests pass: `python3 tests/host/run_host_tests.py` (and `scripts/demo.sh` if the demo script is present).
+- [ ] Host tests pass: `python3 tests/host/run_host_tests.py`; `scripts/demo.sh` exits 0; `scripts/demo_session.sh` and `scripts/measure.sh` are syntax-checked (`bash -n`) and usable against the release binary.
 - [ ] Only owned files changed in your worktree; committed locally with a clear message.

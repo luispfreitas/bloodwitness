@@ -135,8 +135,9 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
 
 ## 2. Engine semantics (`src/engine.blood`)
 
-- `create_template(s)` builds `/bw-template.db` in the ambient `Fs` (MemFs in tests, host
-  Fs in the CLI). Use `Database.open_writer("/bw-template.db", "/")`, execute
+- `create_template(s)` builds `/bw-template.db` in the ambient `Fs` (MemFs in tests and,
+  via `provide { std.sys.MemFs }`, in the CLI as well). Use
+  `Database.open_writer("/bw-template.db", "/")`, execute
   `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`, then `PRAGMA foreign_keys=ON` or
   `OFF` from `s.connection.foreign_keys`, then `s.schema_sql`, then
   `s.data_sql` (non-empty parts). Any SQLite error becomes a `model.Error.Message` with
@@ -239,7 +240,8 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
    - If any serial failure exists: return report with `serial_failures` populated, no
      finding, zero schedules explored. CLI treats this as a scenario/invariant bug, not a
      concurrency finding.
-4. **Bounded interleavings**: total = n0 + n1 (<= 16 effectively; max_depth <= 24). Candidate
+4. **Bounded interleavings**: total = n0 + n1 (<= max_depth, up to 24; each template has
+   at most 16 steps). Candidate
    count = C(total, n0). Enumerate canonical binary interleavings in deterministic
    lexicographic order of mask `0 .. (1u64 << total)`: popcount(mask) must equal n0; bit
    `p` (from most-significant used bit? define clearly) chooses which instance acts at
@@ -278,9 +280,8 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
    cut after the aborting action, is the shrink seed instead. A candidate is accepted iff the
    same step of the same connection still aborts as its last action. The finding has one
    violation: id `sqlite_busy_snapshot`, got `SQLITE_BUSY_SNAPSHOT`, expected `ok`.
-6. Timing: measure wall ns around serial oracle + exploration + shrink using
-   `std.perf.now_ns()` (or `std.sys.Clock.now()`; use whatever compiles in native tests
-   with only Fs? `std.perf.now_ns` works — verify). `elapsed_ns` in report.
+6. Timing: measure wall ns around serial oracle + exploration + shrink with
+   `std.perf.now_ns()`. `elapsed_ns` in report.
 
 Important: the template is built in the ambient Fs at `/bw-template.db`. Each evaluation in a
 `run_check` gets a `provide { std.sys.MemFs }` of its own for `/bw-run-<id>.db`; run IDs are
@@ -400,11 +401,10 @@ Exit codes:
    step < template step count) and plan non-empty; error exit 2 otherwise.
 2. inside MemFs `provide`: build template and `engine.evaluate_plan(... run_id 0)`. If not
    Completed or no violations: print "token did not reproduce a violation" (JSON status
-   `"not_reproduced"`), exit 2? Or exit 0? Choose: replay expects to reproduce; if it no
-   longer reproduces, exit 2 (error/failure to replay) with JSON `reproduced:false`. If
-   violations: emit Python for the plan, stock verify; if verified: write repro to path
-   (default `repro.py`), print replay report, exit 1; if unverified: exit 2. JSON includes
-   token, plan, output, stock fields, reproduced true/false.
+   `"not_reproduced"`, `reproduced:false`), exit 2. If violations: emit Python for the plan,
+   stock verify; if verified: write repro to path (default `repro.py`), print replay report,
+   exit 1; if unverified: exit 2. JSON includes token, plan, output, stock fields,
+   reproduced true/false.
    `replay` exit 1 when reproduced mirrors `check` and `repro.py` (nonzero when bug present).
    With `on_stale_snapshot = "fail"`, a plan that ends in a stale-snapshot abort counts as
    reproduced, with the `sqlite_busy_snapshot` violation. Under the other policies it does not.
