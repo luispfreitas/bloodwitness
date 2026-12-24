@@ -756,11 +756,15 @@ act push -j action --pull=false --container-daemon-socket - -P ubuntu-24.04=loca
 
 `actionlint` reports nothing on `ci.yml`.
 
+Both jobs also passed on GitHub's own `ubuntu-24.04` runner on 2026-12-24
+([run 51595994782](https://github.com/luispfreitas/bloodwitness/actions/runs/51595994782)), with
+Clang 18.1.3, Python 3.12.3, and SQLite 3.45.1. `test` ran 102 Blood tests, 35 host tests, and the
+verifier (26 passed / 1 skipped); `action` gave the same results as with `act`. An earlier run there
+had failed in `action`, a failure `act` did not show: `action.yml` gave `setup-blood` the action's
+own path as `working-directory`, which `hashFiles()` rejects. It now gives the Blood version instead.
+
 **Not verified:**
 
-- Nothing has run on GitHub's own runners. The remote runs so far were refused before they started,
-  because of the account's billing or spending limit. The `act` image is not GitHub's runner image,
-  and `act` replaces the cache service with its own.
 - The action was used as `uses: ./`. The form for other repositories,
   `uses: luispfreitas/bloodwitness@<ref>`, has not been tried.
 - Only Linux x86-64 was run.
@@ -831,7 +835,7 @@ Five open-source SQLite applications were modeled and checked with `./bloodwitne
 
 ### 11.4 Continuation note
 
-External validation across both rounds yielded stock-reproducible and live-reproduced bugs (and clean `BEGIN IMMEDIATE` controls) in multiple independent SQLite applications; continuing past v0.1 is supported. Still pending: the first GitHub-hosted CI run.
+External validation across both rounds yielded stock-reproducible and live-reproduced bugs (and clean `BEGIN IMMEDIATE` controls) in multiple independent SQLite applications; continuing past v0.1 is supported. CI has since passed on GitHub's runners (§10.2).
 
 ---
 
