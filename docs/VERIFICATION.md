@@ -832,3 +832,24 @@ Five open-source SQLite applications were modeled and checked with `./bloodwitne
 ### 11.4 Continuation note
 
 External validation across both rounds yielded stock-reproducible and live-reproduced bugs (and clean `BEGIN IMMEDIATE` controls) in multiple independent SQLite applications; continuing past v0.1 is supported. Still pending: the first GitHub-hosted CI run.
+
+---
+
+## 12. Read-upgrade lock-wait fix, `RETURNING` capture, `init` hints, and release workflow (2026-12-24)
+
+- **§10.4 read-upgrade lock-wait fix (`src/engine.blood`, `src/explore.blood`, `src/repro.blood`):** `classify_sqlite_error` now checks read-upgrade aborts (`in_tx && has_read && !has_write && !holds_write && (OtherWrite || Commit)`) before `writer_conn`, so a read-then-write while another connection holds the write lock is classified as `StaleSnapshot` instead of being folded into `LockWait` (even when the lock holder commits no change). Emitted `repro.py` checks both `SQLITE_BUSY_SNAPSHOT` (517) and immediate non-waiting `SQLITE_BUSY` (5) under `PRAGMA busy_timeout=100` (< 50 ms). `examples/stale_snapshot.toml` now reports `70` interleavings: `10` completed, `0` lock-waits folded, `60` stale-snapshot aborts (matching stock SQLite in `tests/host/test_stock_repro.py` and `tests/host/test_differential.py`).
+- **`RETURNING` `save` capture (`src/scenario.blood`, `src/engine.blood`):** `save` is now accepted on `INSERT`/`UPDATE`/`DELETE`/`REPLACE` statements with a top-level `RETURNING` clause (`scenario.is_returning_dml`), executed via bsqlite `Database.returning` / `returning_params` (0 rows saves `NULL`). Invariants remain read-only (`SELECT`/`WITH`/`VALUES`).
+- **`init --schema` table hints (`src/init.blood`):** Extracts up to 12 `CREATE TABLE` definitions (up to 12 columns each, skipping table-level constraints) into `# Tables found in schema:` comments and adds commented starter `INSERT INTO` lines for up to 3 tables when `--data` is omitted.
+- **Release workflow (`.github/workflows/release.yml`):** Added a tag-triggered (`v*`) / `workflow_dispatch` workflow to build, test, and package Linux x86-64 tarballs with SHA-256 checksums. Not yet run on GitHub-hosted runners.
+
+Gates on this tree (Python 3.14.10, SQLite 3.54.1, Blood 0.0.19):
+
+- `blood check` → exit 0 (`ok: check`)
+- `blood lint` (on edited modules) → exit 0 (pre-existing `repro.stock_verify` advice only; no new lints)
+- `blood test` → `102 passed, 0 failed` (re-verified `src/init.blood`: `20 passed, 0 failed` after removing a literal constraint keyword that matched the source audit)
+- `blood build --release` → exit 0 (`ok: built bloodwitness.main -> bloodwitness`)
+- `python3 tests/host/run_host_tests.py` → `35` unittest tests `OK` (including new read-upgrade empty `BEGIN IMMEDIATE`, `RETURNING` save/replay, and `init` hint tests)
+- `python3 tests/host/test_verify_bloodwitness.py` → `26 passed, 0 failed, 1 skipped` (`slow_stock_timeout`)
+- `BLOODWITNESS_FUZZ=2000 python3 tests/host/test_differential.py` → `3/3 OK` (65.540 s, 0 discrepancies across 2,000 random scenarios, bundled examples, and statement/pair forms)
+- `bash -n scripts/*.sh && bash scripts/demo.sh` → exit 0
+- `.github/workflows/release.yml` parsed cleanly with PyYAML (`actionlint` not installed on this host)

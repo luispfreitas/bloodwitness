@@ -48,7 +48,8 @@ Step keys:
   literal int or str, `{ param = <i> }` (0-based index into the instance's `params`), or
   `{ var = "<name>" }` (a variable saved by an earlier step of the same template). The list
   must have exactly one entry per placeholder. Without `params`, see "Parameter binding".
-- `save` optional str: only valid on row-returning steps (`SELECT`/`WITH`/`VALUES`); saves
+- `save` optional str: only valid on row-returning steps (`SELECT`/`WITH`/`VALUES`, or
+  `INSERT`/`UPDATE`/`DELETE`/`REPLACE` with a top-level `RETURNING` clause); saves
   the first cell of the first row, which may be an integer, text, or NULL. No row saves NULL.
   A REAL or BLOB cell is a runtime scenario error. Variable names are per-instance.
 - `when` optional inline table `{ var = "<name>", op = "<op>", value = <int or str> }`. `op`
@@ -160,8 +161,9 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
     `SELECT`, `WITH`, `VALUES`. `PRAGMA` is executed through `exec` as a non-row-returning
     step with its result rows discarded (the locked bsqlite 0.0.19 package rejects PRAGMA
     through `query`); it never marks a read snapshot. Everything else is non-row-returning.
-    `INSERT ... RETURNING` is executed with `exec` (no capture); use `save` only on
-    row-returning steps.
+    `INSERT`/`UPDATE`/`DELETE`/`REPLACE ... RETURNING` with `save` executes through
+    `Database.returning` / `returning_params` to capture the first cell of the first row
+    (without `save` it executes with `exec` and discards rows).
   - Two kinds of step are a fatal `model.Error` that says how to rewrite them, because
     bsqlite 0.0.19 locks or takes snapshots differently from SQLite there and the result
     could be a false clean: `SAVEPOINT`, `RELEASE`, and `ROLLBACK TO` anywhere, and `PRAGMA`
@@ -180,19 +182,18 @@ C(8,4)=70 interleavings, 68 lock-waits folded, 2 completed serialized schedules,
     The engine therefore holds a deferred `BEGIN` back (`pending_begin`) and runs it right
     before that connection's next statement, except a query without `FROM`.
   - `.Busy` from bsqlite is classified explicitly:
-    - if another connection currently holds `writer_conn` (static interleaving attempts a
+    - if this connection is inside an explicit transaction and `has_read && !has_write`
+      and does not hold `writer_conn` and the step is a write or `COMMIT`: this is an
+      immediate abort without waiting for `busy_timeout` (`SQLITE_BUSY_SNAPSHOT` after a
+      concurrent commit, or immediate read-upgrade `SQLITE_BUSY` while another connection
+      holds the write lock). Best-effort `ROLLBACK`; return `EvalOutcome.StaleSnapshot`.
+      Checking this before `writer_conn` ensures read-upgrade aborts are not folded into
+      lock waits even when the lock holder commits no change.
+    - else if another connection currently holds `writer_conn` (static interleaving attempts a
       blocked step while the other writer is still open): return `EvalOutcome.LockWait`
       for this candidate. Do not wait or retry inside the engine. The explorer folds this
       candidate into the equivalent post-commit order, which is enumerated separately.
-      This assumes that the application waits. With a busy timeout SQLite does wait, except
-      when the blocked transaction has already read: then its write fails at once. The
-      post-commit order of such a schedule is normally a stale-snapshot abort and is counted
-      there. It completes instead if the lock holder commits no change, so a schedule in which
-      the application gets "database is locked" can be missed (README, Limitations).
-    - else if this connection is inside an explicit transaction and `has_read && !has_write`
-      and the step is a write or `COMMIT`: this is a stale-snapshot abort
-      (`SQLITE_BUSY_SNAPSHOT` in stock WAL mode). Best-effort `ROLLBACK`; return
-      `EvalOutcome.StaleSnapshot`.
+      This assumes that the application waits (e.g. via `busy_timeout`).
     - otherwise return `EvalOutcome.LockWait` (e.g. contended `BEGIN IMMEDIATE` when the
       lock holder was not tracked, or an autocommit write busy).
   - `.Constraint` (or other expected application-level failure?) — `.Constraint` returns
@@ -326,10 +327,13 @@ DB files stay in memory and only scenario input/output use host Fs.
     failed-marker lines and `sys.exit(1)`. If none fail, print
     `BLOODWITNESS_REPRO: no violation scenario=<name> sqlite=<version>` and exit 0.
   - For a stale-snapshot finding (`expected_ids` contains `sqlite_busy_snapshot`),
-    `STALE_ABORT_AT` is the index of the last action. If exactly that action fails with
-    extended code 517, print the marker line with id `sqlite_busy_snapshot`,
-    `got=SQLITE_BUSY_SNAPSHOT expected=ok`, and exit 1. Python before 3.11 does not expose the
-    code, so there the script accepts the message `database is locked`.
+    `STALE_ABORT_AT` is the index of the last action. If that action fails with extended
+    code 517 (`SQLITE_BUSY_SNAPSHOT`), or with code 5 (`SQLITE_BUSY`) inside a transaction
+    that fails immediately under `PRAGMA busy_timeout=100` (< 50ms, distinguishing a
+    read-upgrade abort from a lock wait), print the marker line with id
+    `sqlite_busy_snapshot`, `got=SQLITE_BUSY_SNAPSHOT expected=ok`, and exit 1. Python
+    before 3.11 does not expose the code, so there the script accepts the message
+    `database is locked`.
   - If `expected_ids` is non-empty, the Python script still checks all invariants, but
     the stock verifier requires one of the expected ids to appear violated. (Marker format
     must let the verifier check both marker and id.)
@@ -453,6 +457,10 @@ from `Input { trace, schema, data, name }`. Main reads the files. The CLI needs 
   `PRAGMA foreign_keys` has in the schema or else the data.
 - Without a trace there is one template `tx` with the placeholder step `SELECT 1`, used by the
   instances `T1` and `T2`.
+- When `--schema` contains `CREATE TABLE` statements, `init` lists up to 12 tables (with up to
+  12 column names each, skipping table-level constraints) in a `# Tables found in schema:`
+  comment block, and adds commented starter `INSERT INTO` lines for up to 3 tables when
+  `--data` is omitted.
 - **The output always parses with `scenario.parse`.** Input for which that is impossible, such
   as a statement with named placeholders, is an error (exit 2), and nothing is written.
 

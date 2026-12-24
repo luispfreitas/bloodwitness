@@ -104,7 +104,7 @@ kind = "empty"          # a violation when the query returns rows
 
 - `schema` and `data` are SQL scripts; seed rows can be in either.
 - Exactly 2 instances, which may use different templates. At most 16 steps per template; `[limits] max_depth` (default 16, at most 24) caps the steps of both together. Unknown keys are errors.
-- One SQLite statement per step. `save` works on `SELECT`/`WITH`/`VALUES` and keeps the first cell of the first row: integer, text, or NULL (also when there is no row).
+- One SQLite statement per step. `save` works on `SELECT`/`WITH`/`VALUES` and `INSERT`/`UPDATE`/`DELETE`/`REPLACE ... RETURNING`, keeping the first cell of the first row: integer, text, or NULL (also when there is no row).
 - `when`: `op` is `eq`, `ne`, `lt`, `le`, `gt`, `ge` with a `value`, or `is_null`, `not_null` without. A variable that was never saved makes it false.
 - Only plain `?` placeholders. `params` has one entry per `?`: a literal, `{ param = 0 }` (instance param by index), or `{ var = "used" }`.
 - Invariants: one query each, with `kind = "empty"` (no rows allowed) or `expected = <int or string>` (compared with the first cell). They run after both connections have finished.
@@ -148,7 +148,7 @@ Give each scenario its own `--repro` path. The default is `repro.py`, which the 
 
 **Constraints.** A step that a `UNIQUE` or `CHECK` constraint rejects ends its schedule and counts as a `tx failure`, not as a violation. So a clean result with tx failures means that the constraint stopped the race and the app gets an error there.
 
-**Lock waits.** The model assumes that a blocked connection waits until the other one commits. That holds with a busy timeout for `BEGIN IMMEDIATE`, for writes outside a transaction, and when a transaction's first statement writes. It does not hold for a transaction that has already read: its write fails at once with "database is locked", whatever the timeout. That usually shows up as `stale_aborts`, but not when the other transaction holds the lock and commits nothing. So mention plain `BEGIN` + read + write as a risk even if the check is clean. With no busy timeout, any blocked statement fails. The `busy_timeout=0ms` in the report is how the tool itself runs, not a setting to match to the app.
+**Lock waits.** The model assumes that a blocked connection waits until the other one commits. That holds with a busy timeout for `BEGIN IMMEDIATE`, for writes outside a transaction, and when a transaction's first statement writes. It does not hold for a transaction that has already read: its write fails at once with "database is locked", whatever the timeout, so bloodwitness reports that case as `stale_aborts` even if the lock holder commits nothing. With no busy timeout, any blocked statement fails. The `busy_timeout=0ms` in the report is how the tool itself runs, not a setting to match to the app.
 
 ## 5. Report
 
