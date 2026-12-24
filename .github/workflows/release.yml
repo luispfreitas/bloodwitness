@@ -1,0 +1,76 @@
+name: release
+
+# Builds, tests, packages, and (for v* tags) attaches the Linux x86-64 release
+# tarball to a GitHub Release. Manual workflow_dispatch runs upload the tarball
+# as a workflow artifact only. Not yet run on GitHub-hosted runners.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Check, lint, and test
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build release binary
+        run: blood build --release
+
+      - name: Host tests on stock sqlite3
+        run: python3 tests/host/run_host_tests.py
+
+      - name: Package release archive
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          ./bloodwitness --version
+          if [ "$REF_TYPE" = "tag" ]; then
+            ver="$REF_NAME"
+          else
+            ver="dev-${SHA:0:7}"
+          fi
+          stage="dist/bloodwitness-${ver}-linux-x86_64"
+          rm -rf dist
+          mkdir -p "$stage"
+          cp bloodwitness LICENSE README.md skills/bloodwitness/SKILL.md "$stage/"
+          tar -C dist -czf "dist/bloodwitness-${ver}-linux-x86_64.tar.gz" "bloodwitness-${ver}-linux-x86_64"
+          rm -rf "$stage"
+          (cd dist && sha256sum "bloodwitness-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodwitness-linux-x86_64
+          path: dist/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* --generate-notes
